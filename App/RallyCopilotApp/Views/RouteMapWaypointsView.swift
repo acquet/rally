@@ -395,16 +395,27 @@ struct RouteMapWaypointsView: View {
         isSearchingPlace = true
         defer { isSearchingPlace = false }
 
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = q
-        let search = MKLocalSearch(request: request)
-        if let response = try? await search.start(), let first = response.mapItems.first {
-            let c = first.placemark.coordinate
+        if let found = await Self.lookupFirstCoordinate(query: q) {
             cameraPosition = .region(MKCoordinateRegion(
-                center: c,
+                center: CLLocationCoordinate2D(latitude: found.latitude, longitude: found.longitude),
                 latitudinalMeters: 2500,
                 longitudinalMeters: 2500
             ))
+        }
+    }
+
+    private nonisolated static func lookupFirstCoordinate(query: String) async -> GeoCoordinate? {
+        await withCheckedContinuation { continuation in
+            let request = MKLocalSearch.Request()
+            request.naturalLanguageQuery = query
+            let search = MKLocalSearch(request: request)
+            search.start { response, _ in
+                if let coord = response?.mapItems.first?.placemark.coordinate {
+                    continuation.resume(returning: GeoCoordinate(latitude: coord.latitude, longitude: coord.longitude))
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
         }
     }
 
