@@ -4,14 +4,107 @@ import PaceNoteEngine
 import SwiftUI
 
 struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
     @Bindable var appState: RallyAppState
+
+    @State private var selectedVoiceId: String
+    @State private var speechRate: Float
+    @State private var installedVoices: [InstalledVoiceOption] = []
 
     private let vehicles: [VehicleProfile] = [.sportRoadCar, .touring, .rallyTarmac]
     private let grips: [GripProfile] = [.dryAsphalt, .dampAsphalt, .wetColdAsphalt, .gravel]
 
+    init(appState: RallyAppState) {
+        self.appState = appState
+        _selectedVoiceId = State(initialValue: appState.audioOutput.selectedVoiceIdentifier ?? "__auto__")
+        _speechRate = State(initialValue: appState.audioOutput.baseSpeechRate)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
+                Section("Voix Copilote Naturelle (Français)") {
+                    HStack {
+                        Text("Voix active")
+                        Spacer()
+                        Text(appState.audioOutput.activeVoiceDisplayName)
+                            .font(.caption.bold())
+                            .foregroundStyle(.cyan)
+                    }
+
+                    Picker("Choisir la voix", selection: $selectedVoiceId) {
+                        Text("Auto (Meilleure voix FR neuronale)").tag("__auto__")
+                        ForEach(installedVoices) { v in
+                            Text("\(v.name) — \(v.qualityBadge)").tag(v.id)
+                        }
+                    }
+                    .onChange(of: selectedVoiceId) { _, newValue in
+                        appState.audioOutput.selectedVoiceIdentifier = (newValue == "__auto__") ? nil : newValue
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Fluidité / Débit vocal")
+                            Spacer()
+                            Text(String(format: "%.2fx", Double(speechRate) / 0.50))
+                                .monospacedDigit()
+                                .foregroundStyle(.cyan)
+                        }
+                        Slider(value: $speechRate, in: 0.44...0.60, step: 0.01)
+                            .tint(.cyan)
+                            .onChange(of: speechRate) { _, newRate in
+                                appState.audioOutput.baseSpeechRate = newRate
+                            }
+                    }
+
+                    Button {
+                        appState.audioOutput.previewText("80 mètres, droite 4 qui referme 2 tard, sur gauche 3 long, attention dos-d'âne.")
+                    } label: {
+                        Label("Écouter un essai fluide", systemImage: "speaker.wave.3.fill")
+                            .font(.subheadline.bold())
+                    }
+
+                    if !appState.audioOutput.hasHighQualityFrenchVoiceInstalled {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Astuce pour une voix ultra-naturelle", systemImage: "sparkles")
+                                .font(.caption.bold())
+                                .foregroundStyle(.yellow)
+                            Text("Tu peux télécharger gratuitement les voix Apple neuronales sur ton iPhone : Réglages iOS → Accessibilité → Contenu énoncé → Voix → Français → Audrey ou Thomas (Améliorée / Premium). L'app les utilisera automatiquement !")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("Audio Copilote & Latence Bluetooth") {
+                    Picker("Verbosité", selection: $appState.audioConfig.verbosity) {
+                        Text("Essentiel").tag(VerbosityLevel.essential)
+                        Text("Rallye (standard)").tag(VerbosityLevel.rally)
+                        Text("Complet").tag(VerbosityLevel.complete)
+                    }
+
+                    VStack(alignment: .leading) {
+                        HStack {
+                            Text("Marge d'anticipation")
+                            Spacer()
+                            Text(String(format: "%.1f s", appState.audioConfig.reactionTimeSeconds))
+                                .monospacedDigit()
+                        }
+                        Slider(value: $appState.audioConfig.reactionTimeSeconds, in: 1.5...4.5, step: 0.1)
+                    }
+
+                    VStack(alignment: .leading) {
+                        HStack {
+                            Text("Compensation latence Bluetooth")
+                            Spacer()
+                            Text("\(Int((appState.audioConfig.bluetoothLatencySeconds * 1000.0).rounded())) ms")
+                                .monospacedDigit()
+                        }
+                        Slider(value: $appState.audioConfig.bluetoothLatencySeconds, in: 0.0...0.45, step: 0.025)
+                    }
+                }
+
                 Section("Mode d'Affichage & Sécurité") {
                     Picker("Environnement", selection: $appState.audioConfig.drivingMode) {
                         Text("Route Ouverte (défensif)").tag(DrivingDisplayMode.openRoad)
@@ -43,42 +136,17 @@ struct SettingsView: View {
                         Task { await appState.recompileActivePackageWithCurrentSettings() }
                     }
                 }
-
-                Section("Audio Copilote & Latence Bluetooth") {
-                    Picker("Verbosité", selection: $appState.audioConfig.verbosity) {
-                        Text("Essentiel").tag(VerbosityLevel.essential)
-                        Text("Rallye (standard)").tag(VerbosityLevel.rally)
-                        Text("Complet").tag(VerbosityLevel.complete)
-                    }
-
-                    VStack(alignment: .leading) {
-                        HStack {
-                            Text("Marge d'anticipation")
-                            Spacer()
-                            Text(String(format: "%.1f s", appState.audioConfig.reactionTimeSeconds))
-                                .monospacedDigit()
-                        }
-                        Slider(value: $appState.audioConfig.reactionTimeSeconds, in: 1.5...4.5, step: 0.1)
-                    }
-
-                    VStack(alignment: .leading) {
-                        HStack {
-                            Text("Compensation latence Bluetooth")
-                            Spacer()
-                            Text("\(Int((appState.audioConfig.bluetoothLatencySeconds * 1000.0).rounded())) ms")
-                                .monospacedDigit()
-                        }
-                        Slider(value: $appState.audioConfig.bluetoothLatencySeconds, in: 0.0...0.45, step: 0.025)
-                    }
-
-                    Button {
-                        appState.audioOutput.previewText("80 mètres, droite 4 referme 2 tard, sur gauche 3, attention dos-d'âne")
-                    } label: {
-                        Label("Tester la voix copilote", systemImage: "speaker.wave.3.fill")
-                    }
+            }
+            .navigationTitle("Réglages & Voix")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Fermer") { dismiss() }
                 }
             }
-            .navigationTitle("Réglages")
+            .onAppear {
+                installedVoices = appState.audioOutput.availableFrenchVoices()
+            }
         }
     }
 }

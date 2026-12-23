@@ -248,6 +248,16 @@ struct RouteMapWaypointsView: View {
             }
             .navigationTitle("Carte & Calls")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        appState.startDrivingAndOpenMap()
+                    } label: {
+                        Label("Conduire", systemImage: "play.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                }
+            }
             .alert("Nouveau Projet", isPresented: $showNewProjectAlert) {
                 TextField("Nom du projet", text: $quickProjectName)
                 Button("Créer") {

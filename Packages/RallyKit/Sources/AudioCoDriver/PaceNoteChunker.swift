@@ -162,14 +162,20 @@ public enum PaceNoteChunker {
                 }
             }
 
+            // Natural fluid prosody: join base corner + modifiers with spaces (no robotic comma pauses),
+            // reserving commas only for braking/hazard/connector rhythm breaks.
+            let corePhrase = parts.prefix(1).joined()
+            let tailMods = parts.dropFirst().joined(separator: " ")
+            var clause = tailMods.isEmpty ? corePhrase : "\(corePhrase) \(tailMods)"
+
             if note.brakingLevel == .hardBrake {
-                parts.append(isFrench ? "gros frein" : "hard brake")
+                clause += isFrench ? ", gros frein" : ", hard brake"
             } else if note.brakingLevel == .brake && verbosity != .essential {
-                parts.append(isFrench ? "frein" : "brake")
+                clause += isFrench ? ", frein" : ", brake"
             }
 
             if verbosity == .complete && !note.blindFlags.isEmpty {
-                parts.append(isFrench ? "aveugle" : "blind")
+                clause += isFrench ? ", virage aveugle" : ", blind corner"
             }
 
             if let topHazard = note.hazards.max(by: { $0.severity < $1.severity }) {
@@ -178,23 +184,22 @@ public enum PaceNoteChunker {
                     || (verbosity == .essential && topHazard.severity >= .high)
                 if shouldSpeak && topHazard.type != .crest && topHazard.type != .dip && topHazard.type != .steepDrop {
                     let fmt = PaceNoteFormatterFactory.make(languageCode: languageCode)
-                    parts.append(fmt.formatStandaloneHazard(topHazard))
+                    clause += ", \(fmt.formatStandaloneHazard(topHazard))"
                 }
             }
 
-            var phrase = parts.joined(separator: ", ")
             if !isLastInGroup, let conn = note.connector {
                 switch conn {
-                case .into: phrase += isFrench ? ", sur" : ", into"
-                case .and: phrase += isFrench ? ", et" : ", and"
-                case .distance(let m): phrase += isFrench ? ", \(m) mètres" : ", \(m)"
+                case .into: clause += isFrench ? " sur" : " into"
+                case .and: clause += isFrench ? " et" : " and"
+                case .distance(let m): clause += isFrench ? ", \(m) mètres" : ", \(m)"
                 }
             } else if isLastInGroup && verbosity != .essential, let conn = note.connector {
                 if case .distance(let m) = conn, m <= 250 {
-                    phrase += isFrench ? ", \(m) mètres" : ", \(m)"
+                    clause += isFrench ? ", \(m) mètres" : ", \(m)"
                 }
             }
-            segments.append(phrase)
+            segments.append(clause)
         }
 
         return segments.joined(separator: " ")

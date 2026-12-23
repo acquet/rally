@@ -46,6 +46,21 @@ struct ProjectsView: View {
                 if let active = appState.activeProject {
                     Section("Actions sur « \(active.name) »") {
                         Button {
+                            appState.startDrivingAndOpenMap()
+                        } label: {
+                            Label("Démarrer le Copilote (Carte 3D Live)", systemImage: "location.north.fill")
+                                .font(.headline.bold())
+                                .foregroundStyle(.green)
+                        }
+
+                        Button {
+                            appState.selectedTab = .routePlanner
+                        } label: {
+                            Label("Définir un itinéraire A→B (+ détours & petites routes)", systemImage: "point.topleft.down.to.point.bottomright.curvepath.fill")
+                                .foregroundStyle(.cyan)
+                        }
+
+                        Button {
                             importingGPXForProjectId = active.id
                         } label: {
                             Label(
@@ -88,6 +103,13 @@ struct ProjectsView: View {
             }
             .navigationTitle("Projets")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        appState.showSettingsSheet = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         showNewProjectSheet = true

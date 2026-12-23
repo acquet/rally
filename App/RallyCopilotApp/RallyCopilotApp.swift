@@ -26,33 +26,42 @@ struct MainTabView: View {
     @Bindable var appState: RallyAppState
 
     var body: some View {
-        TabView {
+        TabView(selection: $appState.selectedTab) {
             ProjectsView(appState: appState)
+                .tag(AppTab.projects)
                 .tabItem {
                     Label("Projets", systemImage: "folder.fill")
                 }
 
-            RouteMapWaypointsView(appState: appState)
+            RoutePlannerView(appState: appState)
+                .tag(AppTab.routePlanner)
                 .tabItem {
-                    Label("Carte & Calls", systemImage: "map.fill")
+                    Label("GPS / Trajet", systemImage: "point.topleft.down.to.point.bottomright.curvepath.fill")
+                }
+
+            RouteMapWaypointsView(appState: appState)
+                .tag(AppTab.mapWaypoints)
+                .tabItem {
+                    Label("Carte & Calls", systemImage: "mappin.and.ellipse")
                 }
 
             DriveHUDView(appState: appState)
+                .tag(AppTab.drive)
                 .tabItem {
-                    Label("Conduite", systemImage: "gauge.with.needle.fill")
+                    Label("Conduite", systemImage: "car.fill")
                 }
 
             BriefingView(appState: appState)
+                .tag(AppTab.briefing)
                 .tabItem {
                     Label("Briefing", systemImage: "chart.xyaxis.line")
                 }
-
-            SettingsView(appState: appState)
-                .tabItem {
-                    Label("Réglages", systemImage: "slider.horizontal.3")
-                }
         }
         .tint(.cyan)
+        .sheet(isPresented: $appState.showSettingsSheet) {
+            SettingsView(appState: appState)
+                .preferredColorScheme(.dark)
+        }
     }
 }
 

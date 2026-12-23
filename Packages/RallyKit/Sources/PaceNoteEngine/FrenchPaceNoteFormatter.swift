@@ -40,59 +40,68 @@ public struct FrenchPaceNoteFormatter: PaceNoteFormatting, Sendable {
             parts.append("\(corePrefix) \(note.notationValue)")
         }
 
-        // 2. Priority geometric modifiers
+        // 2. Priority geometric modifiers phrased naturally (fewer artificial TTS pauses)
+        var coreClause = parts.joined(separator: " ")
+        var modifierWords: [String] = []
+        var secondaryClauses: [String] = []
+
         for mod in note.modifiers {
             switch mod {
             case .tightens(let target):
                 if let target {
                     let targetStr = severityLabel(target, system: system)
-                    parts.append("referme \(targetStr)")
+                    modifierWords.append("qui referme \(targetStr)")
                 } else {
-                    parts.append("referme")
+                    modifierWords.append("qui referme")
                 }
             case .opens(let target):
                 if let target {
                     let targetStr = severityLabel(target, system: system)
-                    parts.append("ouvre \(targetStr)")
+                    modifierWords.append("qui ouvre \(targetStr)")
                 } else {
-                    parts.append("ouvre")
+                    modifierWords.append("qui ouvre")
                 }
             case .doubleApex:
-                parts.append("double")
+                modifierWords.append("double")
             case .lateApex:
-                parts.append("tard")
+                modifierWords.append("tard")
             case .veryLong:
-                parts.append("très long")
+                modifierWords.append("très long")
             case .long:
-                parts.append("long")
+                modifierWords.append("long")
             case .overCrest:
-                parts.append("sur crête")
+                modifierWords.append("sur crête")
             case .intoDip:
-                parts.append("en compression")
+                modifierWords.append("en compression")
             case .plunge:
-                parts.append("plonge")
+                modifierWords.append("qui plonge")
             case .offCamber:
-                parts.append("dévers extérieur")
+                secondaryClauses.append("dévers extérieur")
             case .banked:
-                parts.append("relevé")
+                modifierWords.append("relevé")
             case .dontCut:
-                parts.append("ne pas couper")
+                secondaryClauses.append("ne pas couper")
             case .chicane:
-                parts.append("chicane")
+                modifierWords.append("en chicane")
             case .kink:
-                break // already folded into prefix
+                break
             }
         }
+
+        if !modifierWords.isEmpty {
+            coreClause += " " + modifierWords.joined(separator: " ")
+        }
+        var clauses: [String] = [coreClause] + secondaryClauses
 
         // 3. Braking callout for significant deceleration
         switch note.brakingLevel {
         case .hardBrake:
-            parts.append("gros frein")
+            clauses.append("gros frein")
         case .brake:
-            parts.append("frein")
+            clauses.append("frein")
         case .lift:
             if note.severity <= .grade4 {
-                parts.append("soulage")
+                clauses.append("soulage")
             }
         case .none:
             break
@@ -103,22 +112,22 @@ public struct FrenchPaceNoteFormatter: PaceNoteFormatting, Sendable {
             $0.type != .crest && $0.type != .dip && $0.type != .steepDrop
         }
         if let topHazard = extraHazards.max(by: { $0.severity < $1.severity }) {
-            parts.append(formatStandaloneHazard(topHazard))
+            clauses.append(formatStandaloneHazard(topHazard))
         }
 
         // 5. Connector to next corner
         if let connector = note.connector {
             switch connector {
             case .into:
-                parts.append("sur")
+                clauses.append("sur")
             case .and:
-                parts.append("et")
+                clauses.append("et")
             case .distance(let meters):
-                parts.append("\(meters) mètres")
+                clauses.append("\(meters) mètres")
             }
         }
 
-        return parts.joined(separator: ", ")
+        return clauses.joined(separator: ", ")
     }
 
     public func formatStandaloneHazard(_ hazard: Hazard) -> String {

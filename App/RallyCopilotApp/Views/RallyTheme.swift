@@ -79,4 +79,18 @@ enum RallyTheme {
         case .critical: return "Critique (P0 — prioritaire)"
         }
     }
+
+    static func navigationIconName(for maneuver: NavigationManeuverType) -> String {
+        switch maneuver {
+        case .depart: return "location.north.fill"
+        case .straight: return "arrow.up"
+        case .slightLeft, .keepLeft: return "arrow.up.left"
+        case .slightRight, .keepRight: return "arrow.up.right"
+        case .turnLeft, .sharpLeft: return "arrow.turn.up.left"
+        case .turnRight, .sharpRight: return "arrow.turn.up.right"
+        case .uTurn: return "arrow.uturn.left"
+        case .roundabout: return "arrow.triangle.2.circlepath"
+        case .arrive: return "flag.checkered"
+        }
+    }
 }

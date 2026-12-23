@@ -34,8 +34,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.rallycopilot.ios
-        MARKETING_VERSION: "0.6.0"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "0.8.0"
+        CURRENT_PROJECT_VERSION: "3"
         SWIFT_VERSION: "6.0"
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -44,8 +44,8 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: RallyCopilot
-        CFBundleShortVersionString: "0.6.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "0.8.0"
+        CFBundleVersion: "3"
         UILaunchScreen:
           UIColorName: ""
         UIRequiresFullScreen: false
@@ -54,6 +54,8 @@ targets:
           - audio
         NSLocationWhenInUseUsageDescription: "RallyCopilot utilise le GPS haute précision pour localiser votre véhicule et annoncer les virages et vos waypoints vocaux."
         NSLocationAlwaysAndWhenInUseUsageDescription: "Permet au copilote vocal de continuer les annonces lorsque l'écran est verrouillé ou l'application en arrière-plan."
+        NSLocationTemporaryUsageDescriptionDictionary:
+          RallyNavigation: "La position exacte (GPS haute précision) est indispensable pour annoncer chaque virage et chaque waypoint vocal au bon mètre."
         NSMotionUsageDescription: "Les capteurs IMU (gyroscope/accéléromètre) assurent la fusion capteur 50 Hz, la continuité en tunnel et la détection des bosses."
         NSBluetoothAlwaysUsageDescription: "Permet de connecter un récepteur GPS externe Bluetooth haute fréquence (10–25 Hz)."
         UISupportedInterfaceOrientations:

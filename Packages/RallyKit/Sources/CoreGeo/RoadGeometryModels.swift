@@ -631,6 +631,7 @@ public struct EnrichedRoutePackage: Codable, Hashable, Sendable, Identifiable {
     public var paceNotes: [PaceNote]
     public var hazards: [Hazard]
     public var customWaypoints: [CustomCallWaypoint]
+    public var navigationSteps: [NavigationStep]
     public var speedProfile: [SpeedProfilePoint]
     public var sourceStatuses: [SourceStatus]
     public var mapRegionRef: String?
@@ -652,6 +653,7 @@ public struct EnrichedRoutePackage: Codable, Hashable, Sendable, Identifiable {
         paceNotes: [PaceNote],
         hazards: [Hazard],
         customWaypoints: [CustomCallWaypoint] = [],
+        navigationSteps: [NavigationStep] = [],
         speedProfile: [SpeedProfilePoint],
         sourceStatuses: [SourceStatus],
         mapRegionRef: String? = nil,
@@ -671,6 +673,7 @@ public struct EnrichedRoutePackage: Codable, Hashable, Sendable, Identifiable {
         self.paceNotes = paceNotes
         self.hazards = hazards
         self.customWaypoints = customWaypoints
+        self.navigationSteps = navigationSteps
         self.speedProfile = speedProfile
         self.sourceStatuses = sourceStatuses
         self.mapRegionRef = mapRegionRef

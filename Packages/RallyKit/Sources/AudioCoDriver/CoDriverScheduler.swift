@@ -16,9 +16,12 @@ public actor CoDriverScheduler {
     private var chunks: [ChunkedPaceCall] = []
     private var standaloneHazards: [Hazard] = []
     private var routeCustomWaypoints: [CustomCallWaypoint] = []
+    private var navigationSteps: [NavigationStep] = []
 
     private var spokenChunkNoteIds: Set<UUID> = []
     private var spokenHazardIds: Set<UUID> = []
+    private var spokenNavPreWarnIds: Set<UUID> = []
+    private var spokenNavActionIds: Set<UUID> = []
 
     private var activeAnnouncementPriority: AudioPriority?
     private var activeSpeechEndTime: Date = .distantPast
@@ -51,8 +54,11 @@ public actor CoDriverScheduler {
         let attachedHazardIds = Set(package.paceNotes.flatMap { $0.hazards.map(\.id) })
         self.standaloneHazards = package.hazards.filter { !attachedHazardIds.contains($0.id) }
         self.routeCustomWaypoints = package.customWaypoints
+        self.navigationSteps = package.navigationSteps
         self.spokenChunkNoteIds.removeAll()
         self.spokenHazardIds.removeAll()
+        self.spokenNavPreWarnIds.removeAll()
+        self.spokenNavActionIds.removeAll()
         self.waypointEngine.resetCooldowns()
         self.activeAnnouncementPriority = nil
         self.activeSpeechEndTime = .distantPast
@@ -68,6 +74,8 @@ public actor CoDriverScheduler {
     public func reset() async {
         spokenChunkNoteIds.removeAll()
         spokenHazardIds.removeAll()
+        spokenNavPreWarnIds.removeAll()
+        spokenNavActionIds.removeAll()
         waypointEngine.resetCooldowns()
         activeAnnouncementPriority = nil
         activeSpeechEndTime = .distantPast
@@ -183,6 +191,46 @@ public actor CoDriverScheduler {
                         estimatedDurationSeconds: dur,
                         isCustomWaypointCall: false,
                         featureDistanceS: hz.s
+                    ))
+                }
+            }
+            // 4. Evaluate Turn-by-Turn GPS Navigation instructions (pre-warning ~220 m + action ~55 m)
+            for step in navigationSteps where step.maneuver != .depart {
+                let distAhead = step.distanceS - currentS
+                if distAhead < -15.0 {
+                    spokenNavPreWarnIds.insert(step.id)
+                    spokenNavActionIds.insert(step.id)
+                    continue
+                }
+
+                let actionDist = max(45.0, min(95.0, pose.speedMPS * 3.5))
+                let preWarnDist = max(180.0, min(320.0, pose.speedMPS * 10.0))
+
+                if !spokenNavActionIds.contains(step.id) && distAhead <= actionDist {
+                    spokenNavActionIds.insert(step.id)
+                    spokenNavPreWarnIds.insert(step.id)
+                    let text = step.instructionText
+                    let dur = PaceNoteChunker.estimateDuration(for: text, cadence: config.speechCadenceMultiplier)
+                    candidates.append(SpokenAnnouncement(
+                        priority: .p1TightCorner,
+                        text: text,
+                        urgentShortText: text,
+                        estimatedDurationSeconds: dur,
+                        isCustomWaypointCall: false,
+                        featureDistanceS: step.distanceS
+                    ))
+                } else if !spokenNavPreWarnIds.contains(step.id) && distAhead <= preWarnDist && distAhead > actionDist + 60.0 {
+                    spokenNavPreWarnIds.insert(step.id)
+                    let rounded = max(100, Int((distAhead / 50.0).rounded()) * 50)
+                    let text = "Dans \(rounded) mètres, \(step.instructionText.prefix(1).lowercased() + step.instructionText.dropFirst())"
+                    let dur = PaceNoteChunker.estimateDuration(for: text, cadence: config.speechCadenceMultiplier)
+                    candidates.append(SpokenAnnouncement(
+                        priority: .p2Standard,
+                        text: text,
+                        urgentShortText: step.instructionText,
+                        estimatedDurationSeconds: dur,
+                        isCustomWaypointCall: false,
+                        featureDistanceS: step.distanceS
                     ))
                 }
             }

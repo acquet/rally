@@ -4,12 +4,8 @@ import CoreMotion
 import Foundation
 import SensorFusion
 
-// MARK: - Non-Isolated CoreMotion Pump (Eliminates Swift 6 @MainActor Queue Assertion Crash)
+// MARK: - Non-Isolated CoreMotion Pump (Zero Swift 6 @MainActor Queue Crash)
 
-/// Dedicated non-`@MainActor` wrapper around `CMMotionManager`.
-/// Because `CMDeviceMotionHandler` executes on a background `OperationQueue`, declaring the
-/// closure inside a non-isolated type prevents Swift 6 from inserting an implicit
-/// `dispatch_assert_queue(main)` check that crashes on real iOS devices.
 private final class CoreMotionPump: @unchecked Sendable {
     private let motionManager = CMMotionManager()
     private let motionQueue: OperationQueue = {
@@ -54,10 +50,11 @@ private final class CoreMotionPump: @unchecked Sendable {
     }
 }
 
-// MARK: - iOS Location + IMU Sensor Fusion Manager
+// MARK: - High-Precision iOS Location + Heading + 50 Hz IMU EKF Manager
 
-/// Bridges iOS `CLLocationManager` (automotive navigation + background location) and
-/// 50 Hz `CoreMotionPump` into `PhoneToVehicleCalibrator` + `VehicleEKF`.
+/// Bridges iOS `CLLocationManager` (`BestForNavigation`, magnetometer heading when slow,
+/// stale-fix & cell-tower outlier rejection, Full Accuracy request) and 50 Hz `CoreMotionPump`
+/// into `PhoneToVehicleCalibrator` + `VehicleEKF`, publishing smooth 20 Hz updates.
 @MainActor
 public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDelegate {
     private let locationManager = CLLocationManager()
@@ -66,6 +63,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     private var calibrator = PhoneToVehicleCalibrator()
     private var ekf = VehicleEKF()
     private var latestRawUserAccel = Vector3D.zero
+    private var latestCompassHeadingDegrees: Double?
     private var isRunning = false
     private var imuPublishCounter = 0
 
@@ -74,6 +72,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     public var onAuthorizationChange: (@MainActor (CLAuthorizationStatus) -> Void)?
 
     public private(set) var authorizationStatus: CLAuthorizationStatus = .notDetermined
+    public private(set) var isReducedAccuracy: Bool = false
     public private(set) var latestState: FusedVehicleState?
     public private(set) var latestHorizontalAccuracyMeters: Double?
     public private(set) var calibrationStatus: CalibrationStatus = CalibrationStatus(
@@ -89,15 +88,22 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.activityType = .automotiveNavigation
         locationManager.distanceFilter = kCLDistanceFilterNone
+        locationManager.headingFilter = 2.0
         locationManager.pausesLocationUpdatesAutomatically = false
         authorizationStatus = locationManager.authorizationStatus
+        isReducedAccuracy = (locationManager.accuracyAuthorization == .reducedAccuracy)
     }
 
     public func requestPermissions() {
         locationManager.requestWhenInUseAuthorization()
     }
 
-    /// Requests a single GPS fix for map "Center on Me" even when not actively driving.
+    /// Prompts iOS for temporary Full Accuracy ("Position exacte") if the user had Reduced Accuracy on.
+    public func requestFullAccuracyIfNeeded() {
+        guard locationManager.accuracyAuthorization == .reducedAccuracy else { return }
+        locationManager.requestTemporaryFullAccuracyAuthorization(withPurposeKey: "RallyNavigation")
+    }
+
     public func requestOneShotLocation() {
         if authorizationStatus == .notDetermined {
             locationManager.requestWhenInUseAuthorization()
@@ -114,8 +120,12 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         if authorizationStatus == .notDetermined {
             locationManager.requestWhenInUseAuthorization()
         }
+        requestFullAccuracyIfNeeded()
         configureBackgroundLocationSafely()
         locationManager.startUpdatingLocation()
+        if CLLocationManager.headingAvailable() {
+            locationManager.startUpdatingHeading()
+        }
 
         motionPump.start { [weak self] sample in
             Task { @MainActor [weak self] in
@@ -128,12 +138,18 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         guard isRunning else { return }
         isRunning = false
         locationManager.stopUpdatingLocation()
+        locationManager.stopUpdatingHeading()
         motionPump.stop()
     }
 
     public func recalibrateMount() {
         calibrator.reset()
         calibrationStatus = calibrator.status
+    }
+
+    /// Allows an external 10–25 Hz Bluetooth LE GPS receiver (RaceBox / u-blox) to feed the EKF directly.
+    public func ingestExternalGPSFix(_ fix: GPSFix) {
+        handleGPSFix(fix)
     }
 
     private func configureBackgroundLocationSafely() {
@@ -157,15 +173,18 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         let vGyro = calibrator.toVehicleFrame(sample.rotationRateRadS)
         ekf.predict(vehicleAccelMPS2: vAccel, vehicleYawRateRadS: vGyro.z, timestamp: sample.timestamp)
 
-        // Forward 50 Hz calibrated acceleration to RecceIMU road-shock detector
         onHighRateCalibratedIMU?(vAccel, sample.timestamp)
 
-        // Publish UI/pipeline snapshots at ~10 Hz (every 5th 50 Hz tick)
+        // Publish smooth 20 Hz pose updates (every 2–3 IMU ticks at 50 Hz) for fluid 3D map animation
         imuPublishCounter += 1
-        if imuPublishCounter >= 5 {
+        if imuPublishCounter >= 3 {
             imuPublishCounter = 0
             calibrationStatus = calibrator.status
-            if let fused = ekf.currentState(at: sample.timestamp) {
+            if var fused = ekf.currentState(at: sample.timestamp) {
+                // Use magnetometer heading when stationary/very slow (< 2 m/s) where GPS course is noisy
+                if fused.speedMPS < 2.0, let compass = latestCompassHeadingDegrees {
+                    fused.headingDegrees = compass
+                }
                 latestState = fused
                 onStateUpdate?(fused, calibrationStatus)
             }
@@ -176,9 +195,11 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
 
     public nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
+        let reduced = (manager.accuracyAuthorization == .reducedAccuracy)
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.authorizationStatus = status
+            self.isReducedAccuracy = reduced
             if self.isRunning {
                 self.configureBackgroundLocationSafely()
                 if status == .authorizedAlways || status == .authorizedWhenInUse {
@@ -189,8 +210,22 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         }
     }
 
+    public nonisolated func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        let heading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        guard heading >= 0 else { return }
+        Task { @MainActor [weak self] in
+            self?.latestCompassHeadingDegrees = heading
+        }
+    }
+
     public nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let loc = locations.last else { return }
+        // Filter out stale cached fixes (> 3.5 s old) and invalid horizontal accuracy
+        let fresh = locations.filter { loc in
+            loc.horizontalAccuracy > 0.0 && abs(loc.timestamp.timeIntervalSinceNow) <= 3.5
+        }
+        guard let loc = fresh.last ?? locations.last else { return }
+        guard loc.horizontalAccuracy > 0.0 else { return }
+
         let fix = GPSFix(
             coordinate: GeoCoordinate(
                 latitude: loc.coordinate.latitude,
@@ -199,9 +234,9 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
             ),
             horizontalAccuracyMeters: loc.horizontalAccuracy,
             speedMPS: max(0.0, loc.speed),
-            speedAccuracyMPS: loc.speedAccuracy >= 0 ? loc.speedAccuracy : 0.8,
+            speedAccuracyMPS: loc.speedAccuracy >= 0 ? loc.speedAccuracy : 0.6,
             courseDegrees: loc.course,
-            courseAccuracyDegrees: loc.courseAccuracy >= 0 ? loc.courseAccuracy : 12.0,
+            courseAccuracyDegrees: loc.courseAccuracy >= 0 ? loc.courseAccuracy : 10.0,
             timestamp: loc.timestamp,
             source: .internalCoreLocation
         )
@@ -211,11 +246,15 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     }
 
     public nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        // Non-fatal: CoreLocation can briefly fail indoors or before satellite lock; never crash.
+        // Non-fatal; CoreLocation retries automatically as satellites acquire lock.
     }
 
     private func handleGPSFix(_ fix: GPSFix) {
-        latestHorizontalAccuracyMeters = fix.horizontalAccuracyMeters > 0 ? fix.horizontalAccuracyMeters : nil
+        // Once initialized with a good fix, ignore low-quality cell-tower jumps (> 45 m)
+        if ekf.isInitialized && fix.horizontalAccuracyMeters > 45.0 {
+            return
+        }
+        latestHorizontalAccuracyMeters = fix.horizontalAccuracyMeters
         if fix.isSpeedValid {
             calibrator.ingestLongitudinalObservation(
                 gpsSpeedMPS: fix.speedMPS,
@@ -225,7 +264,10 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         }
         ekf.update(gps: fix)
         calibrationStatus = calibrator.status
-        if let fused = ekf.currentState(at: fix.timestamp) {
+        if var fused = ekf.currentState(at: fix.timestamp) {
+            if fused.speedMPS < 2.0, let compass = latestCompassHeadingDegrees {
+                fused.headingDegrees = compass
+            }
             latestState = fused
             onStateUpdate?(fused, calibrationStatus)
         }

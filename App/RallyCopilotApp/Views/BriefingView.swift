@@ -50,6 +50,15 @@ struct BriefingView: View {
                         }
                     } else if appState.activePackage != nil {
                         Button {
+                            appState.driveSource = .dryRun
+                            appState.startDrivingAndOpenMap()
+                        } label: {
+                            Label("Simuler le trajet (Dry-Run sur Carte 3D)", systemImage: "play.fill")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.green)
+                        }
+
+                        Button {
                             Task { await appState.preDownloadActiveProjectOnline() }
                         } label: {
                             Label("Pré-télécharger Mode 2 (OSM + IGN 1m + Météo + LOS 3D)", systemImage: "arrow.down.circle.fill")
@@ -233,6 +242,15 @@ struct BriefingView: View {
                 }
             }
             .navigationTitle("Briefing & Télémétrie")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        appState.showSettingsSheet = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                }
+            }
             .fileImporter(isPresented: $showGPXImporter, allowedContentTypes: gpxContentTypes) { result in
                 switch result {
                 case .success(let url):

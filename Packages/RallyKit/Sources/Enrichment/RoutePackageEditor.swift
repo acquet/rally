@@ -286,6 +286,11 @@ public enum RoutePackageEditor {
             }
         }
 
+        // Preserve turn-by-turn navigation steps from previous package if recompiled didn't replace them
+        if merged.navigationSteps.isEmpty && !previous.navigationSteps.isEmpty {
+            merged.navigationSteps = previous.navigationSteps
+        }
+
         merged.updatedAt = Date()
         merged.checksum = merged.computeChecksum()
         return ManualEditReconciliationResult(

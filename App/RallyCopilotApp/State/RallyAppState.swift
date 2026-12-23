@@ -3,6 +3,7 @@ import CoreGeo
 import CoreLocation
 import Enrichment
 import Foundation
+import MapKit
 import Observation
 import PaceNoteEngine
 import RecceIMU
@@ -15,13 +16,26 @@ public enum ActiveDriveSource: String, CaseIterable, Sendable {
     case liveGPS = "GPS Réel"
 }
 
+public enum AppTab: Hashable, Sendable {
+    case projects
+    case routePlanner
+    case mapWaypoints
+    case drive
+    case briefing
+}
+
 @MainActor
 @Observable
 public final class RallyAppState {
+    // MARK: - Navigation Tab & Sheets
+    public var selectedTab: AppTab = .projects
+    public var showSettingsSheet: Bool = false
+
     // MARK: - Core Services
     public let audioOutput = IOSAudioOutput()
     public let sensorManager = IOSLocationAndMotionManager()
     public let store = LocalRouteStore()
+    public let routePlanner = RoutePlannerService()
     private let scheduler: CoDriverScheduler
     private var routeMatcher = RouteMapMatcher()
     private var recceAnalyzer = RecceRoadAnalyzer()
@@ -38,10 +52,20 @@ public final class RallyAppState {
     public var dryRunSpeedMultiplier: Double = 1.5
     public var hasAcceptedSafetyNotice: Bool = UserDefaults.standard.bool(forKey: "rally.safetyAccepted")
 
-    // MARK: - Named Projects (Each Project owns its pre-downloaded route + special custom calls + segments + recce)
+    // MARK: - Named Projects
     public var projects: [RallyProject] = []
     public var activeProjectId: UUID?
     public var globalWaypoints: [CustomCallWaypoint] = []
+
+    // MARK: - A -> B (+ Detours + Petites Routes) Route Planner State
+    public var plannedCandidates: [PlannedRouteCandidate] = []
+    public var selectedCandidateId: UUID?
+    public var isPlanningRoute: Bool = false
+    public var activeNavDestination: RoutePlanStop?
+    public var activeNavDetours: [RoutePlanStop] = []
+    public var activeNavOptions: RoutePlanOptions = .petitesRoutes
+    private var offRouteSecondsCounter: Double = 0.0
+    private var isRerouting: Bool = false
 
     public var completenessReport: EnrichmentCompletenessReport?
     public var isEnriching: Bool = false
@@ -54,8 +78,11 @@ public final class RallyAppState {
     public var currentSpeedMPS: Double = 0.0
     public var currentDistanceS: Double = 0.0
     public var currentCoordinate: GeoCoordinate?
+    /// Road-snapped coordinate for smooth jitter-free map display when matched within 18 m of route.
+    public var displayCoordinate: GeoCoordinate?
     public var currentHeadingDegrees: Double = 0.0
     public var currentGPSAccuracyMeters: Double?
+    public var isReducedGPSAccuracy: Bool = false
     public var trackingHealth: TrackingHealth = .nominal
     public var calibrationStatus: CalibrationStatus = CalibrationStatus(
         state: .uncalibrated,
@@ -66,6 +93,8 @@ public final class RallyAppState {
     public var upcomingPaceNote: PaceNote?
     public var distanceToUpcomingNote: Double?
     public var nextPaceNotePreview: PaceNote?
+    public var upcomingNavigationStep: NavigationStep?
+    public var distanceToUpcomingNavStep: Double?
     public var nearestUpcomingCustomWaypoint: (waypoint: CustomCallWaypoint, distanceMeters: Double)?
     public var activeSpokenBanner: SpokenAnnouncement?
     public var liveSegmentState: SegmentTimingState = .idle
@@ -73,7 +102,7 @@ public final class RallyAppState {
     public var detectedRecceCountThisDrive: Int = 0
     public var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
 
-    // MARK: - Convenience Project Accessors
+    // MARK: - Convenience Accessors
 
     public var activeProject: RallyProject? {
         guard let id = activeProjectId else { return projects.first }
@@ -84,7 +113,6 @@ public final class RallyAppState {
         activeProject?.enrichedRoute
     }
 
-    /// Waypoints active right now = current loaded Project's special custom calls + any explicitly Global waypoints.
     public var activeCustomWaypoints: [CustomCallWaypoint] {
         (activeProject?.customWaypoints ?? []) + globalWaypoints
     }
@@ -113,24 +141,35 @@ public final class RallyAppState {
         } else if let first = projects.first {
             await selectProject(id: first.id)
         }
+        sensorManager.requestOneShotLocation()
     }
 
-    /// Creates a new named project (either empty for map custom calls, or with an initial GPX track).
     @discardableResult
-    public func createProject(name: String, notes: String = "", gpxData: Data? = nil) async -> RallyProject {
+    public func createProject(
+        name: String,
+        notes: String = "",
+        gpxData: Data? = nil,
+        precompiledPackage: EnrichedRoutePackage? = nil
+    ) async -> RallyProject {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let projectName = trimmed.isEmpty ? "Nouveau Projet" : trimmed
 
-        var pkg: EnrichedRoutePackage?
-        if let gpxData {
+        var pkg = precompiledPackage
+        if pkg == nil, let gpxData {
             pkg = compileGPXLocally(data: gpxData, overrideName: projectName)
+        }
+
+        var segments: [Segment] = []
+        if let p = pkg, let seg = makeDefaultSegment(from: p) {
+            segments = [seg]
         }
 
         let project = RallyProject(
             name: projectName,
             notes: notes,
             enrichedRoute: pkg,
-            customWaypoints: []
+            customWaypoints: [],
+            segments: segments
         )
         await store.saveProject(project)
         projects = await store.loadProjects()
@@ -149,15 +188,10 @@ public final class RallyAppState {
             notes: "Spéciale de démonstration pré-chargée avec virages 6→1, épingle, chicane, crête et compression.",
             gpxData: data
         )
-        // Auto-create a default geodesic Segment covering the Col de Turini stage
-        if let pkg = project.enrichedRoute, let seg = makeDefaultSegment(from: pkg) {
-            project.segments = [seg]
-            project.lastPreDownloadedAt = Date()
-            await persistActiveProject(project)
-        }
+        project.lastPreDownloadedAt = Date()
+        await persistActiveProject(project)
     }
 
-    /// Switches the active Project: loads ONLY this project's pre-downloaded notes, custom calls, and segments!
     public func selectProject(id: UUID) async {
         if isDrivingActive { stopDriving() }
         activeProjectId = id
@@ -171,13 +205,19 @@ public final class RallyAppState {
 
         if let pkg = project.enrichedRoute {
             currentDistanceS = 0.0
-            currentCoordinate = pkg.origin
-            refreshUpcomingNote(atS: 0.0)
-            // Default to Dry-Run if demo has route and user isn't driving, keep Live GPS if waypoint-only
+            if driveSource == .dryRun {
+                currentCoordinate = pkg.origin
+                displayCoordinate = pkg.origin
+            } else if displayCoordinate == nil {
+                displayCoordinate = currentCoordinate ?? pkg.origin
+            }
+            refreshUpcomingFeatures(atS: 0.0)
         } else {
             upcomingPaceNote = nil
             distanceToUpcomingNote = nil
             nextPaceNotePreview = nil
+            upcomingNavigationStep = nil
+            distanceToUpcomingNavStep = nil
             driveSource = .liveGPS
         }
 
@@ -224,7 +264,218 @@ public final class RallyAppState {
         UserDefaults.standard.set(true, forKey: "rally.safetyAccepted")
     }
 
-    // MARK: - Attach GPX & Pre-Download Mode 2 Enrichment into Active Project
+    // MARK: - A -> B (+ Detours + Petites Routes) Route Planning & GPS Navigation
+
+    /// Computes candidate routes (Valhalla OSM -> OSRM -> Apple MKDirections fallback).
+    public func planNavigationRoute(
+        start: RoutePlanStop,
+        detours: [RoutePlanStop],
+        destination: RoutePlanStop,
+        options: RoutePlanOptions
+    ) async {
+        isPlanningRoute = true
+        lastErrorMessage = nil
+        plannedCandidates = []
+        selectedCandidateId = nil
+        activeNavDestination = destination
+        activeNavDetours = detours
+        activeNavOptions = options
+
+        defer { isPlanningRoute = false }
+
+        do {
+            let results = try await routePlanner.planRoute(
+                start: start,
+                detours: detours,
+                destination: destination,
+                options: options
+            )
+            plannedCandidates = results
+            selectedCandidateId = results.first?.id
+        } catch {
+            // Ultimate fallback: Apple native MKDirections (works directly via iOS Maps servers!)
+            if let appleCandidates = await planViaAppleMKDirectionsFallback(
+                start: start,
+                detours: detours,
+                destination: destination,
+                options: options
+            ), !appleCandidates.isEmpty {
+                plannedCandidates = routePlanner.rankCandidates(appleCandidates, options: options)
+                selectedCandidateId = plannedCandidates.first?.id
+            } else {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Saves a planned candidate route as a named Project (and optionally runs full Mode 2 offline pre-download),
+    /// then optionally launches Live 3D Navigation immediately!
+    public func applyPlannedRoute(
+        candidate: PlannedRouteCandidate,
+        projectName: String,
+        saveIntoExistingActiveProject: Bool,
+        runMode2PreDownload: Bool,
+        startNavigationImmediately: Bool
+    ) async {
+        let pipeline = PaceNotePipeline()
+        var cfg = PaceNoteEngineConfig.enrichedRoute
+        cfg.notationSystem = notationSystem
+        var pkg = pipeline.compile(
+            name: projectName,
+            points: candidate.points,
+            vehicle: selectedVehicle,
+            grip: selectedGrip,
+            config: cfg
+        )
+        pkg.navigationSteps = candidate.navigationSteps
+        pkg.checksum = pkg.computeChecksum()
+
+        if saveIntoExistingActiveProject, var existing = activeProject {
+            existing.enrichedRoute = pkg
+            existing.customWaypoints = snapWaypoints(existing.customWaypoints, onto: pkg)
+            existing.enrichedRoute?.customWaypoints = existing.customWaypoints
+            if existing.segments.isEmpty, let seg = makeDefaultSegment(from: pkg) {
+                existing.segments = [seg]
+            }
+            existing.updatedAt = Date()
+            await persistActiveProject(existing)
+        } else {
+            let modeNote = candidate.isSmallRoadsChoice
+                ? "Itinéraire Petites Routes (\(String(format: "%.1f km", candidate.distanceMeters / 1000.0)), sinuosité \(Int(candidate.sinuosityDegPerKm))°/km)"
+                : "Itinéraire GPS (\(String(format: "%.1f km", candidate.distanceMeters / 1000.0)))"
+            await createProject(name: projectName, notes: modeNote, precompiledPackage: pkg)
+        }
+
+        if runMode2PreDownload {
+            await preDownloadActiveProjectOnline()
+        }
+
+        if startNavigationImmediately {
+            driveSource = .liveGPS
+            startDrivingAndOpenMap()
+        }
+    }
+
+    /// Fallback router using Apple MapKit `MKDirections` wrapped in a Swift 6-safe `nonisolated` continuation.
+    private func planViaAppleMKDirectionsFallback(
+        start: RoutePlanStop,
+        detours: [RoutePlanStop],
+        destination: RoutePlanStop,
+        options: RoutePlanOptions
+    ) async -> [PlannedRouteCandidate]? {
+        let stops = [start] + detours + [destination]
+        guard stops.count >= 2 else { return nil }
+
+        var combinedCoords: [GeoCoordinate] = []
+        var combinedSteps: [NavigationStep] = []
+        var totalDist = 0.0
+        var totalTime = 0.0
+
+        for i in 0..<(stops.count - 1) {
+            guard let leg = await Self.computeAppleLeg(
+                from: stops[i].coordinate,
+                to: stops[i + 1].coordinate,
+                avoidHighways: options.preferSmallRoads || options.avoidMotorways,
+                avoidTolls: options.preferSmallRoads || options.avoidTolls
+            ) else { return nil }
+
+            for var step in leg.steps {
+                step.distanceS += totalDist
+                combinedSteps.append(step)
+            }
+            if combinedCoords.isEmpty {
+                combinedCoords.append(contentsOf: leg.coords)
+            } else {
+                combinedCoords.append(contentsOf: leg.coords.dropFirst())
+            }
+            totalDist += leg.distance
+            totalTime += leg.duration
+        }
+
+        let sinuosity = RoutePlannerService.computeSinuosityDegPerKm(coords: combinedCoords)
+        return [
+            PlannedRouteCandidate(
+                label: options.preferSmallRoads ? "Petites routes (Apple Plans)" : "Itinéraire (Apple Plans)",
+                sourceRouter: "Apple MapKit",
+                points: combinedCoords.map { RawTrackPoint(coordinate: $0) },
+                navigationSteps: combinedSteps,
+                distanceMeters: totalDist,
+                durationSeconds: totalTime,
+                sinuosityDegPerKm: sinuosity,
+                isSmallRoadsChoice: options.preferSmallRoads
+            ),
+        ]
+    }
+
+    private struct AppleLegOutput: Sendable {
+        let coords: [GeoCoordinate]
+        let steps: [NavigationStep]
+        let distance: Double
+        let duration: Double
+    }
+
+    private nonisolated static func computeAppleLeg(
+        from a: GeoCoordinate,
+        to b: GeoCoordinate,
+        avoidHighways: Bool,
+        avoidTolls: Bool
+    ) async -> AppleLegOutput? {
+        await withCheckedContinuation { continuation in
+            let req = MKDirections.Request()
+            req.source = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: a.latitude, longitude: a.longitude)))
+            req.destination = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: b.latitude, longitude: b.longitude)))
+            req.transportType = .automobile
+            req.requestsAlternateRoutes = true
+            if #available(iOS 18.0, *) {
+                req.highwayPreference = avoidHighways ? .avoid : .any
+                req.tollPreference = avoidTolls ? .avoid : .any
+            }
+
+            let directions = MKDirections(request: req)
+            directions.calculate { response, _ in
+                guard let routes = response?.routes, !routes.isEmpty else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                // Pick most winding route if avoiding highways, else fastest
+                let chosen = avoidHighways
+                    ? (routes.max { $0.polyline.pointCount < $1.polyline.pointCount } ?? routes[0])
+                    : (routes.min { $0.expectedTravelTime < $1.expectedTravelTime } ?? routes[0])
+
+                let count = chosen.polyline.pointCount
+                var rawCoords = [CLLocationCoordinate2D](repeating: CLLocationCoordinate2D(), count: count)
+                chosen.polyline.getCoordinates(&rawCoords, range: NSRange(location: 0, length: count))
+                let geoCoords = rawCoords.map { GeoCoordinate(latitude: $0.latitude, longitude: $0.longitude) }
+
+                var runningS = 0.0
+                var steps: [NavigationStep] = []
+                for step in chosen.steps where !step.instructions.isEmpty {
+                    let ptCount = step.polyline.pointCount
+                    var c = CLLocationCoordinate2D(latitude: a.latitude, longitude: a.longitude)
+                    if ptCount > 0 {
+                        step.polyline.getCoordinates(&c, range: NSRange(location: 0, length: 1))
+                    }
+                    steps.append(NavigationStep(
+                        distanceS: runningS,
+                        maneuver: .straight,
+                        instructionText: step.instructions,
+                        lengthMeters: step.distance,
+                        coordinate: GeoCoordinate(latitude: c.latitude, longitude: c.longitude)
+                    ))
+                    runningS += step.distance
+                }
+
+                continuation.resume(returning: AppleLegOutput(
+                    coords: geoCoords,
+                    steps: steps,
+                    distance: chosen.distance,
+                    duration: chosen.expectedTravelTime
+                ))
+            }
+        }
+    }
+
+    // MARK: - Attach GPX & Pre-Download Mode 2 Enrichment
 
     public func attachGPXToActiveProject(_ data: Data) async {
         guard var project = activeProject else {
@@ -233,7 +484,6 @@ public final class RallyAppState {
         }
         guard let pkg = compileGPXLocally(data: data, overrideName: project.name) else { return }
         project.enrichedRoute = pkg
-        // Re-snap existing project custom waypoints onto the newly imported route
         project.customWaypoints = snapWaypoints(project.customWaypoints, onto: pkg)
         project.enrichedRoute?.customWaypoints = project.customWaypoints
         if project.segments.isEmpty, let seg = makeDefaultSegment(from: pkg) {
@@ -243,11 +493,9 @@ public final class RallyAppState {
         await persistActiveProject(project)
     }
 
-    /// Pre-downloads and compiles full Mode 2 multi-source data (OSM + IGN 1m/Copernicus + Météo/Soleil + 3D LOS + Recce)
-    /// into the active Project so it runs 100% offline in the car.
     public func preDownloadActiveProjectOnline() async {
         guard var project = activeProject, let currentPkg = project.enrichedRoute else {
-            lastErrorMessage = "Importe d'abord un fichier .GPX dans ce projet pour pré-télécharger les notes Mode 2."
+            lastErrorMessage = "Définis d'abord un itinéraire A→B ou importe un .GPX dans ce projet."
             return
         }
 
@@ -356,7 +604,6 @@ public final class RallyAppState {
         await persistActiveProject(project)
     }
 
-    /// Saves a custom voice waypoint directly into the ACTIVE Project (or globally across all projects if chosen).
     public func saveCustomWaypoint(_ waypoint: CustomCallWaypoint, alwaysActiveGlobal: Bool) async {
         if alwaysActiveGlobal {
             var wp = waypoint
@@ -370,7 +617,6 @@ public final class RallyAppState {
             return
         }
 
-        // Ensure an active project exists
         if activeProject == nil {
             await createProject(name: "Mes Calls Perso")
         }
@@ -416,7 +662,6 @@ public final class RallyAppState {
         }
     }
 
-    /// Quick 1-tap Recce tag (bump / gravel / water / don't cut) at current GPS pose.
     public func dropQuickRecceTag(type: HazardType, note: String) async {
         guard var project = activeProject,
               let coord = currentCoordinate ?? project.enrichedRoute?.origin else { return }
@@ -436,11 +681,18 @@ public final class RallyAppState {
         await persistActiveProject(project)
     }
 
-    // MARK: - Driving & Dry-Run Control
+    // MARK: - Driving & Dry-Run Control (Auto-Opens Live Driving Map!)
+
+    /// Starts the co-driver AND switches straight to the full-screen Live 3D Driving Map tab!
+    public func startDrivingAndOpenMap() {
+        selectedTab = .drive
+        startDriving()
+    }
 
     public func startDriving() {
         stopDriving()
         isDrivingActive = true
+        offRouteSecondsCounter = 0.0
         detectedRecceCountThisDrive = 0
         pendingRecceObservations.removeAll()
         recceAnalyzer.reset()
@@ -471,7 +723,6 @@ public final class RallyAppState {
         dryRunTask = nil
         sensorManager.stop()
 
-        // Persist any clustered Recce IMU observations detected during the drive
         if wasActive && !pendingRecceObservations.isEmpty, var proj = activeProject {
             let newHazards = RecceMultiPassClusterer.cluster(observations: pendingRecceObservations)
             pendingRecceObservations.removeAll()
@@ -487,7 +738,7 @@ public final class RallyAppState {
 
     private func startDryRunPlayback() {
         guard let project = activeProject, let pkg = project.enrichedRoute else {
-            lastErrorMessage = "Ce projet ne contient pas de tracé GPX : passe en mode « GPS Réel » pour déclencher tes waypoints sur la route !"
+            lastErrorMessage = "Ce projet n'a pas de tracé : passe en « GPS Réel » ou trace un itinéraire A→B !"
             stopDriving()
             return
         }
@@ -511,15 +762,16 @@ public final class RallyAppState {
                 package: pkgForSim,
                 timeline: timeline,
                 config: simCfg,
-                frameIntervalSimSeconds: 0.25
+                frameIntervalSimSeconds: 0.20
             ) {
                 if Task.isCancelled { break }
                 self.currentCoordinate = frame.coordinate
+                self.displayCoordinate = frame.coordinate
                 self.currentHeadingDegrees = frame.headingDegrees
                 self.currentSpeedMPS = frame.speedMPS
                 self.currentDistanceS = frame.s
                 self.trackingHealth = .nominal
-                self.refreshUpcomingNote(atS: frame.s)
+                self.refreshUpcomingFeatures(atS: frame.s)
                 self.refreshNearestCustomWaypoint(from: frame.coordinate, matchedS: frame.s)
 
                 let pose = VehiclePoseSnapshot(
@@ -538,7 +790,7 @@ public final class RallyAppState {
         }
     }
 
-    // MARK: - Live Sensor Callbacks (Zero-Crash CoreLocation + 50 Hz CoreMotionPump)
+    // MARK: - Live Sensor Callbacks (20 Hz EKF + Road-Lock + Auto-Reroute)
 
     private func setupSensorCallbacks() {
         sensorManager.onHighRateCalibratedIMU = { [weak self] vAccel, ts in
@@ -561,11 +813,17 @@ public final class RallyAppState {
 
         sensorManager.onStateUpdate = { [weak self] fused, calStatus in
             guard let self else { return }
-            // Keep latest coordinate updated even before driving (for "Center on Me" on Map!)
             self.currentCoordinate = fused.coordinate
             self.currentGPSAccuracyMeters = self.sensorManager.latestHorizontalAccuracyMeters
+            self.isReducedGPSAccuracy = self.sensorManager.isReducedAccuracy
             self.calibrationStatus = calStatus
-            guard self.isDrivingActive, self.driveSource == .liveGPS else { return }
+
+            guard self.isDrivingActive, self.driveSource == .liveGPS else {
+                if self.displayCoordinate == nil {
+                    self.displayCoordinate = fused.coordinate
+                }
+                return
+            }
 
             self.currentSpeedMPS = fused.speedMPS
             self.currentHeadingDegrees = fused.headingDegrees
@@ -573,15 +831,39 @@ public final class RallyAppState {
 
             var matchedS: Double?
             if let pkg = self.activePackage {
-                if let m = self.routeMatcher.match(pose: fused, origin: pkg.origin, samples: pkg.samples), !m.isOffRoute {
-                    matchedS = m.matchedS
-                    self.currentDistanceS = m.matchedS
-                    self.refreshUpcomingNote(atS: m.matchedS)
+                if let m = self.routeMatcher.match(pose: fused, origin: pkg.origin, samples: pkg.samples) {
+                    if !m.isOffRoute {
+                        self.offRouteSecondsCounter = 0.0
+                        matchedS = m.matchedS
+                        self.currentDistanceS = m.matchedS
+                        // Road-lock display position when within 18 m of centerline for ultra-clean map tracking
+                        if m.lateralOffsetMeters <= 18.0,
+                           let snappedSample = pkg.samples.min(by: { abs($0.s - m.matchedS) < abs($1.s - m.matchedS) }) {
+                            self.displayCoordinate = GeoCoordinate(
+                                latitude: snappedSample.latitude,
+                                longitude: snappedSample.longitude,
+                                altitude: snappedSample.elevation
+                            )
+                        } else {
+                            self.displayCoordinate = fused.coordinate
+                        }
+                        self.refreshUpcomingFeatures(atS: m.matchedS)
+                    } else {
+                        self.displayCoordinate = fused.coordinate
+                        self.offRouteSecondsCounter += 0.06
+                        // Auto-reroute if navigating to a destination and off-route > 6 s
+                        if self.offRouteSecondsCounter >= 6.0,
+                           !self.isRerouting,
+                           let dest = self.activeNavDestination {
+                            self.triggerAutomaticReroute(from: fused.coordinate, to: dest)
+                        }
+                    }
                 }
+            } else {
+                self.displayCoordinate = fused.coordinate
             }
             self.refreshNearestCustomWaypoint(from: fused.coordinate, matchedS: matchedS)
 
-            // Phase 5: Geodesic Segment Chrono update
             if var timer = self.segmentTimer {
                 let timed = TimedTrackSample(
                     timestamp: fused.timestamp,
@@ -602,7 +884,6 @@ public final class RallyAppState {
                 }
             }
 
-            // Phase 4 + Custom Waypoint Voice Scheduler
             let pose = VehiclePoseSnapshot(
                 coordinate: fused.coordinate,
                 headingDegrees: fused.headingDegrees,
@@ -620,6 +901,30 @@ public final class RallyAppState {
         }
     }
 
+    private func triggerAutomaticReroute(from currentCoord: GeoCoordinate, to destination: RoutePlanStop) {
+        isRerouting = true
+        offRouteSecondsCounter = 0.0
+        audioOutput.previewText("Recalcul de l'itinéraire.")
+
+        let startStop = RoutePlanStop(label: "Position actuelle", coordinate: currentCoord)
+        let opts = activeNavOptions
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isRerouting = false }
+            await self.planNavigationRoute(start: startStop, detours: [], destination: destination, options: opts)
+            if let best = self.plannedCandidates.first {
+                await self.applyPlannedRoute(
+                    candidate: best,
+                    projectName: self.activeProject?.name ?? destination.label,
+                    saveIntoExistingActiveProject: true,
+                    runMode2PreDownload: false,
+                    startNavigationImmediately: false
+                )
+                self.routeMatcher.reset()
+            }
+        }
+    }
+
     // MARK: - Internal Helpers
 
     private func persistActiveProject(_ project: RallyProject) async {
@@ -628,7 +933,7 @@ public final class RallyAppState {
         activeProjectId = project.id
         await loadProjectIntoAudioScheduler(project)
         if let pkg = project.enrichedRoute {
-            refreshUpcomingNote(atS: currentDistanceS)
+            refreshUpcomingFeatures(atS: currentDistanceS)
             if let firstSeg = project.segments.first {
                 let pb = project.segmentRuns.filter { $0.segmentId == firstSeg.id }.min { $0.totalTimeSeconds < $1.totalTimeSeconds }
                 segmentTimer = SegmentTimerEngine(
@@ -645,8 +950,6 @@ public final class RallyAppState {
     private func loadProjectIntoAudioScheduler(_ project: RallyProject) async {
         await scheduler.updateConfig(audioConfig)
         if var pkg = project.enrichedRoute {
-            // Avoid double-evaluating project waypoints: scheduler takes route waypoints from pkg
-            // and we pass only globalWaypoints separately (or keep routeCustomWaypoints empty and pass activeCustomWaypoints).
             pkg.customWaypoints = []
             await scheduler.loadRoute(pkg, notationSystem: notationSystem)
         } else {
@@ -713,14 +1016,9 @@ public final class RallyAppState {
         )
     }
 
-    private func refreshUpcomingNote(atS s: Double) {
-        guard let notes = activePackage?.paceNotes else {
-            upcomingPaceNote = nil
-            distanceToUpcomingNote = nil
-            nextPaceNotePreview = nil
-            return
-        }
-        if let idx = notes.firstIndex(where: { $0.distanceEnd >= s }) {
+    private func refreshUpcomingFeatures(atS s: Double) {
+        if let notes = activePackage?.paceNotes,
+           let idx = notes.firstIndex(where: { $0.distanceEnd >= s }) {
             let current = notes[idx]
             upcomingPaceNote = current
             distanceToUpcomingNote = max(0.0, current.distanceStart - s)
@@ -729,6 +1027,15 @@ public final class RallyAppState {
             upcomingPaceNote = nil
             distanceToUpcomingNote = nil
             nextPaceNotePreview = nil
+        }
+
+        if let navSteps = activePackage?.navigationSteps,
+           let nextStep = navSteps.first(where: { $0.maneuver != .depart && $0.distanceS >= s - 10.0 }) {
+            upcomingNavigationStep = nextStep
+            distanceToUpcomingNavStep = max(0.0, nextStep.distanceS - s)
+        } else {
+            upcomingNavigationStep = nil
+            distanceToUpcomingNavStep = nil
         }
     }
 
