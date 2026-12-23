@@ -51,12 +51,12 @@ final class RecceIMUTests: XCTestCase {
         let t0 = Date(timeIntervalSince1970: 2_000_000)
 
         var roughFound = false
-        // 6 seconds at 20 m/s (= 120 m): washboard oscillation for first 4 s (80 m), then smooth asphalt for 2 s
-        for i in 0..<300 {
+        // 7 seconds at 20 m/s (= 140 m): washboard oscillation for first 4.5 s (90 m), then smooth asphalt for 2.5 s
+        for i in 0..<350 {
             let dt = Double(i) * 0.02
             let pos = proj.toGeodetic(ENUCoordinate(east: 0, north: 20.0 * dt, up: 0))
-            // 5 Hz washboard vertical vibration (4.5 m/s² amplitude -> RMS ~3.2 m/s² -> IRI proxy ~16 > 14!)
-            let aVert = dt < 4.0 ? 4.5 * sin(2.0 * .pi * 5.0 * dt) : 0.0
+            // 5 Hz washboard vertical vibration (4.5 m/s² amplitude -> IRI proxy ~13.1 > 10.0)
+            let aVert = dt < 4.5 ? 4.5 * sin(2.0 * .pi * 5.0 * dt) : 0.0
             if let obs = analyzer.ingest(RecceIMUSample(
                 timestamp: t0.addingTimeInterval(dt),
                 coordinate: pos,

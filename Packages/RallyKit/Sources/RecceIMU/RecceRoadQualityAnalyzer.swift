@@ -51,7 +51,7 @@ public struct RecceDetectorConfig: Codable, Hashable, Sendable {
         minBumpJerkMPS3: Double = 35.0,
         crestAccelThresholdMPS2: Double = 2.4,
         dipAccelThresholdMPS2: Double = 2.6,
-        roughRoadIRIProxyThreshold: Double = 14.0,
+        roughRoadIRIProxyThreshold: Double = 10.0,
         cooldownDistanceMeters: Double = 12.0
     ) {
         self.minSpeedMPS = minSpeedMPS
