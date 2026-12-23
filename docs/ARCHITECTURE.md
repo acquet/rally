@@ -181,8 +181,8 @@ MODE 2 : TRAJET ENRICHI (Pré-calcul haute précision / Hors-ligne natif)
 | **Étape 0** | Architecture, contrats de données, CI | Moyenne | **Livrée** |
 | **Phase 1** | `CoreGeo` + `PaceNoteEngine` + tests unitaires + GPX réaliste | Élevée (cœur mathématique) | **Livrée** |
 | **Phase 2** | `Enrichment` (DAG, OSM, IGN/Copernicus, Soleil/Météo, Vision, Fusion, Éditeur, Dry-Run) | Élevée | **Livrée** |
-| **Phase 3** | `SensorFusion` (EKF, calibration axes, HMM, FreeRide MPP) | Très élevée | À venir |
-| **Phase 4** | `AudioCoDriver` + `AppUI` (Anticipation BT, Chunker, HUD OLED) | Élevée | À venir |
+| **Phase 3** | `SensorFusion` (EKF, calibration axes, NMEA 0183, HMM, FreeRide MPP) | Très élevée | **Livrée** |
+| **Phase 4** | `AudioCoDriver` + `App/RallyCopilotApp` (Anticipation BT, Chunker, HUD OLED, Carte & Waypoints, `.ipa` CI) | Élevée | **Livrée** |
 | **Phase 5** | `Telemetry` (Portes géodésiques, interpolation, delta, exports) | Moyenne | À venir |
 | **Phase 6** | `RecceIMU` (DSP bosses, IRI, DBSCAN, annotations rapides) | Moyenne-Élevée | À venir |
 

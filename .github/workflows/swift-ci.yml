@@ -1,13 +1,15 @@
-name: RallyKit Swift Tests
+name: RallyKit Tests & iOS IPA Build
 
 on:
   push:
     branches: [ main, develop ]
   pull_request:
     branches: [ main, develop ]
+  workflow_dispatch:
 
 jobs:
   test-rallykit:
+    name: RallyKit Unit Tests (Swift 6)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
@@ -16,3 +18,44 @@ jobs:
       - name: Run RallyKit unit tests
         working-directory: Packages/RallyKit
         run: swift test --enable-code-coverage
+
+  build-ios-ipa:
+    name: Build iOS App (.ipa for Sideloadly / AltStore)
+    runs-on: macos-15
+    needs: test-rallykit
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: App
+        run: xcodegen generate
+      - name: Build RallyCopilotApp for iOS (ARM64 unsigned)
+        working-directory: App
+        run: |
+          xcodebuild \
+            -project RallyCopilotApp.xcodeproj \
+            -scheme RallyCopilotApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+      - name: Package unsigned .ipa
+        working-directory: App
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/RallyCopilotApp.app dist/Payload/
+          cd dist
+          zip -r -y RallyCopilotApp.ipa Payload
+          ls -lh RallyCopilotApp.ipa
+      - name: Upload RallyCopilotApp.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RallyCopilotApp-iOS-IPA
+          path: App/dist/RallyCopilotApp.ipa
+          retention-days: 30

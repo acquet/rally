@@ -14,6 +14,8 @@ let package = Package(
         .library(name: "CoreGeo", targets: ["CoreGeo"]),
         .library(name: "PaceNoteEngine", targets: ["PaceNoteEngine"]),
         .library(name: "Enrichment", targets: ["Enrichment"]),
+        .library(name: "SensorFusion", targets: ["SensorFusion"]),
+        .library(name: "AudioCoDriver", targets: ["AudioCoDriver"]),
     ],
     targets: [
         // Phase 1: Pure-Swift Geodesy, Smoothing & Versioned Data Models
@@ -21,14 +23,24 @@ let package = Package(
             name: "CoreGeo",
             dependencies: []
         ),
-        // Phase 1: Mathematical Curvature, Segmentation, Elevation, Speed Solver & Custom Waypoints
+        // Phase 1: Curvature, Segmentation, Elevation, Speed Solver & Custom Waypoints
         .target(
             name: "PaceNoteEngine",
             dependencies: ["CoreGeo"]
         ),
-        // Phase 2: Mode 2 Multi-Source Enrichment DAG, Providers, Fusion, Editor & Dry-Run Simulator
+        // Phase 2: Mode 2 Multi-Source Enrichment DAG, Providers, Fusion, Editor & Dry-Run
         .target(
             name: "Enrichment",
+            dependencies: ["CoreGeo", "PaceNoteEngine"]
+        ),
+        // Phase 3: 6-State EKF, Axis Calibration, NMEA 0183, HMM Map-Matching & Free Ride MPP
+        .target(
+            name: "SensorFusion",
+            dependencies: ["CoreGeo", "PaceNoteEngine"]
+        ),
+        // Phase 4: Adaptive Anticipation, BT Compensation, Chunking, Priority Queue & Too Late Guard
+        .target(
+            name: "AudioCoDriver",
             dependencies: ["CoreGeo", "PaceNoteEngine"]
         ),
         // Unit Tests
@@ -46,6 +58,14 @@ let package = Package(
         .testTarget(
             name: "EnrichmentTests",
             dependencies: ["CoreGeo", "PaceNoteEngine", "Enrichment"]
+        ),
+        .testTarget(
+            name: "SensorFusionTests",
+            dependencies: ["CoreGeo", "PaceNoteEngine", "SensorFusion"]
+        ),
+        .testTarget(
+            name: "AudioCoDriverTests",
+            dependencies: ["CoreGeo", "PaceNoteEngine", "AudioCoDriver"]
         ),
     ]
 )

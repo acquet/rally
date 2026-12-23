@@ -1,0 +1,130 @@
+import AudioCoDriver
+import CoreGeo
+import Foundation
+import PaceNoteEngine
+import XCTest
+
+actor RecordingSpeechOutput: CoDriverSpeechOutput {
+    private(set) var spoken: [(announcement: SpokenAnnouncement, interrupted: Bool)] = []
+    private(set) var stopCount: Int = 0
+
+    func speak(_ announcement: SpokenAnnouncement, interruptCurrent: Bool) async {
+        spoken.append((announcement, interruptCurrent))
+    }
+
+    func stopAll() async {
+        stopCount += 1
+    }
+}
+
+final class AudioCoDriverTests: XCTestCase {
+    func testDynamicAnticipationScalesWithSpeedAndBluetoothLatency() {
+        let lowLatency = CoDriverAudioConfig(reactionTimeSeconds: 2.5, bluetoothLatencySeconds: 0.05)
+        let btLatency = CoDriverAudioConfig(reactionTimeSeconds: 2.5, bluetoothLatencySeconds: 0.35)
+
+        let dSlow = lowLatency.callDistanceMeters(currentSpeedMPS: 15.0, targetSpeedMPS: 12.0, speechDurationSeconds: 1.5)
+        let dFast = lowLatency.callDistanceMeters(currentSpeedMPS: 32.0, targetSpeedMPS: 12.0, speechDurationSeconds: 1.5)
+        let dFastBT = btLatency.callDistanceMeters(currentSpeedMPS: 32.0, targetSpeedMPS: 12.0, speechDurationSeconds: 1.5)
+
+        XCTAssertGreaterThan(dFast, dSlow * 2.0)
+        // +0.30 s BT latency at 32 m/s adds exactly ~9.6 m lead distance
+        XCTAssertEqual(dFastBT - dFast, 9.6, accuracy: 0.5)
+    }
+
+    func testChunkerGroupsTightlyLinkedCornersIntoSinglePhrase() {
+        let note1 = PaceNote(
+            distanceStart: 100, distanceApex: 120, distanceEnd: 145,
+            direction: .right, severity: .grade3, notationValue: "3",
+            modifiers: [.tightens(to: .grade2)],
+            distanceToNext: 10, connector: .into,
+            minRadius: 34, effectiveRadius: 35, totalAngleDegrees: 70, arcLength: 45,
+            targetSpeedMPS: 16.0, entrySpeedMPS: 24.0, brakingLevel: .brake
+        )
+        let note2 = PaceNote(
+            distanceStart: 155, distanceApex: 180, distanceEnd: 210,
+            direction: .left, severity: .grade4, notationValue: "4",
+            modifiers: [.long],
+            distanceToNext: 120, connector: .distance(meters: 120),
+            minRadius: 65, effectiveRadius: 68, totalAngleDegrees: 60, arcLength: 55,
+            targetSpeedMPS: 22.0, entrySpeedMPS: 22.0
+        )
+
+        let chunks = PaceNoteChunker.buildChunks(from: [note1, note2], config: .default)
+        XCTAssertEqual(chunks.count, 1, "Corners joined by .into ('sur') must group into 1 fluent phrase")
+        XCTAssertTrue(chunks[0].fullText.contains("sur"))
+        XCTAssertTrue(chunks[0].fullText.contains("Gauche 4"))
+        XCTAssertEqual(chunks[0].urgentShortText, "DROITE 3 !")
+    }
+
+    func testTooLateGuardCompressesLateCallAndP0CustomWaypointPreempts() async {
+        let sink = RecordingSpeechOutput()
+        let scheduler = CoDriverScheduler(config: .default, output: sink)
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+
+        let longDescriptionNote = PaceNote(
+            distanceStart: 120, distanceApex: 140, distanceEnd: 165,
+            direction: .right, severity: .grade2, notationValue: "2",
+            modifiers: [.tightens(to: .grade1), .lateApex, .long, .overCrest],
+            minRadius: 24, effectiveRadius: 26, totalAngleDegrees: 95, arcLength: 45,
+            targetSpeedMPS: 14.0, entrySpeedMPS: 28.0, brakingLevel: .hardBrake,
+            spokenText: "Droite 2, referme 1, tard, long, sur crête, gros frein"
+        )
+        let criticalWaypoint = CustomCallWaypoint(
+            coordinate: origin,
+            spokenText: "DANGER GRAVIER SORTIE",
+            category: .danger,
+            priority: .critical,
+            triggerMode: .fixedDistanceAhead(meters: 40.0),
+            snappedRouteDistanceS: 130.0
+        )
+
+        let pkg = EnrichedRoutePackage(
+            name: "Urgency Test",
+            origin: origin,
+            totalLengthMeters: 300.0,
+            vehicleProfileId: VehicleProfile.sportRoadCar.id,
+            gripProfileId: GripProfile.dryAsphalt.id,
+            samples: [],
+            paceNotes: [longDescriptionNote],
+            hazards: [],
+            customWaypoints: [criticalWaypoint],
+            speedProfile: [],
+            sourceStatuses: []
+        )
+
+        await scheduler.loadRoute(pkg)
+        let t0 = Date(timeIntervalSince1970: 3_000_000)
+
+        // Car suddenly arrives only 28 m before corner at 25 m/s (~1.1 s remaining < full speech duration!)
+        // -> Too Late Guard MUST compress to "DROITE 2 !"
+        let latePose = VehiclePoseSnapshot(
+            coordinate: origin,
+            headingDegrees: 0,
+            speedMPS: 25.0,
+            matchedRouteDistanceS: 92.0,
+            timestamp: t0
+        )
+        let fired1 = await scheduler.tick(pose: latePose)
+        XCTAssertNotNil(fired1)
+        XCTAssertEqual(fired1?.wasCompressedForUrgency, true)
+        XCTAssertEqual(fired1?.text, "DROITE 2 !")
+
+        // 0.2 s later (while previous P1 call is still speaking!), P0 critical custom waypoint fires
+        // -> MUST PREEMPT immediately (interruptCurrent == true)!
+        let wpPose = VehiclePoseSnapshot(
+            coordinate: origin,
+            headingDegrees: 0,
+            speedMPS: 25.0,
+            matchedRouteDistanceS: 96.0,
+            timestamp: t0.addingTimeInterval(0.2)
+        )
+        let fired2 = await scheduler.tick(pose: wpPose)
+        XCTAssertNotNil(fired2)
+        XCTAssertEqual(fired2?.isCustomWaypointCall, true)
+        XCTAssertEqual(fired2?.priority, .p0Critical)
+
+        let history = await sink.spoken
+        XCTAssertEqual(history.count, 2)
+        XCTAssertTrue(history[1].interrupted)
+    }
+}

@@ -1,0 +1,63 @@
+name: RallyCopilotApp
+options:
+  bundleIdPrefix: com.rallycopilot
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+
+packages:
+  RallyKit:
+    path: ../Packages/RallyKit
+
+targets:
+  RallyCopilotApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: RallyCopilotApp
+    dependencies:
+      - package: RallyKit
+        product: CoreGeo
+      - package: RallyKit
+        product: PaceNoteEngine
+      - package: RallyKit
+        product: Enrichment
+      - package: RallyKit
+        product: SensorFusion
+      - package: RallyKit
+        product: AudioCoDriver
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rallycopilot.ios
+        MARKETING_VERSION: "0.4.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: RallyCopilot
+        CFBundleShortVersionString: "0.4.0"
+        CFBundleVersion: "1"
+        UILaunchScreen:
+          UIColorName: ""
+        UIRequiresFullScreen: false
+        UIBackgroundModes:
+          - location
+          - audio
+        NSLocationWhenInUseUsageDescription: "RallyCopilot utilise le GPS haute précision pour localiser votre véhicule et annoncer les virages et vos waypoints vocaux."
+        NSLocationAlwaysAndWhenInUseUsageDescription: "Permet au copilote vocal de continuer les annonces lorsque l'écran est verrouillé ou l'application en arrière-plan."
+        NSMotionUsageDescription: "Les capteurs IMU (gyroscope/accéléromètre) assurent la fusion capteur 50 Hz et la continuité en tunnel."
+        NSBluetoothAlwaysUsageDescription: "Permet de connecter un récepteur GPS externe Bluetooth haute fréquence (10–25 Hz)."
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight

@@ -1,0 +1,494 @@
+import CoreGeo
+import Foundation
+import PaceNoteEngine
+
+// MARK: - Mode 2 Route HMM / Viterbi 1D Map-Matcher (Switchback-Safe)
+
+public struct RouteMatchResult: Hashable, Sendable {
+    public var matchedS: Double
+    public var lateralOffsetMeters: Double
+    public var routeHeadingDegrees: Double
+    public var isOffRoute: Bool
+
+    public init(matchedS: Double, lateralOffsetMeters: Double, routeHeadingDegrees: Double, isOffRoute: Bool) {
+        self.matchedS = matchedS
+        self.lateralOffsetMeters = lateralOffsetMeters
+        self.routeHeadingDegrees = routeHeadingDegrees
+        self.isOffRoute = isOffRoute
+    }
+}
+
+/// Continuity-constrained probabilistic map-matcher for Mode 2 routes.
+/// Uses an HMM emission score (spatial distance + heading alignment) combined with a
+/// forward progression transition score so stacked switchbacks/hairpins never jump tiers.
+public struct RouteMapMatcher: Sendable {
+    private var lastMatchedS: Double?
+    private var lastTimestamp: Date?
+    public var offRouteThresholdMeters: Double
+
+    public init(offRouteThresholdMeters: Double = 45.0) {
+        self.offRouteThresholdMeters = offRouteThresholdMeters
+    }
+
+    public mutating func reset() {
+        lastMatchedS = nil
+        lastTimestamp = nil
+    }
+
+    public mutating func match(
+        pose: FusedVehicleState,
+        origin: GeoCoordinate,
+        samples: [RoadSample]
+    ) -> RouteMatchResult? {
+        guard !samples.isEmpty else { return nil }
+        let proj = LocalENUProjection(origin: origin)
+        let enu = proj.toENU(pose.coordinate)
+
+        let expectedAdvance: Double?
+        if let prevS = lastMatchedS, let prevT = lastTimestamp {
+            let dt = max(0.0, pose.timestamp.timeIntervalSince(prevT))
+            expectedAdvance = prevS + max(0.0, pose.speedMPS) * dt
+        } else {
+            expectedAdvance = nil
+        }
+
+        var bestIdx = 0
+        var bestScore = -Double.greatestFiniteMagnitude
+        var bestLateral = Double.greatestFiniteMagnitude
+
+        let sigmaDist = max(8.0, pose.positionStdDevMeters * 1.5)
+        let sigmaHeading = 38.0
+
+        for i in 0..<samples.count {
+            let s = samples[i]
+            let dist = hypot(enu.east - s.east, enu.north - s.north)
+            // Fast spatial reject unless we haven't locked yet
+            if dist > 180.0 && bestScore > -1e8 { continue }
+
+            // Emission log-likelihood: spatial Gaussian + heading cone
+            var dHdg = (pose.headingDegrees - s.headingDegrees).truncatingRemainder(dividingBy: 360.0)
+            if dHdg > 180.0 { dHdg -= 360.0 }
+            if dHdg < -180.0 { dHdg += 360.0 }
+
+            let emissionSpatial = -(dist * dist) / (2.0 * sigmaDist * sigmaDist)
+            let emissionHeading = pose.speedMPS >= 2.0 ? -(dHdg * dHdg) / (2.0 * sigmaHeading * sigmaHeading) : 0.0
+
+            // Transition log-likelihood: strongly favors continuous curvilinear progression
+            let transition: Double
+            if let expS = expectedAdvance {
+                let dsErr = s.s - expS
+                // Penalize backward jumps more heavily than slight forward jitter
+                let sigmaTrans = dsErr < -10.0 ? 12.0 : 35.0
+                transition = -(dsErr * dsErr) / (2.0 * sigmaTrans * sigmaTrans)
+            } else {
+                transition = 0.0
+            }
+
+            let score = emissionSpatial + emissionHeading + transition
+            if score > bestScore {
+                bestScore = score
+                bestIdx = i
+                bestLateral = dist
+            }
+        }
+
+        let matched = samples[bestIdx]
+        let offRoute = bestLateral > offRouteThresholdMeters
+        if !offRoute {
+            lastMatchedS = matched.s
+            lastTimestamp = pose.timestamp
+        }
+
+        return RouteMatchResult(
+            matchedS: matched.s,
+            lateralOffsetMeters: bestLateral,
+            routeHeadingDegrees: matched.headingDegrees,
+            isOffRoute: offRoute
+        )
+    }
+}
+
+// MARK: - Mode 1 Free Ride Road Graph & Most Probable Path (MPP) Engine
+
+public enum RoadClass: Int, Codable, Hashable, Sendable, Comparable {
+    case serviceOrParking = 0
+    case residential = 1
+    case unclassified = 2
+    case tertiary = 3
+    case secondary = 4
+    case primary = 5
+    case trunk = 6
+
+    public static func < (lhs: RoadClass, rhs: RoadClass) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+public struct RoadGraphEdge: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var startNodeId: String
+    public var endNodeId: String
+    public var coordinates: [GeoCoordinate]
+    public var roadClass: RoadClass
+    public var refCode: String?
+    public var name: String?
+    public var isOneWay: Bool
+    public var isRoundabout: Bool
+    public var surface: SurfaceType
+
+    public init(
+        id: String,
+        startNodeId: String,
+        endNodeId: String,
+        coordinates: [GeoCoordinate],
+        roadClass: RoadClass = .secondary,
+        refCode: String? = nil,
+        name: String? = nil,
+        isOneWay: Bool = false,
+        isRoundabout: Bool = false,
+        surface: SurfaceType = .asphalt
+    ) {
+        self.id = id
+        self.startNodeId = startNodeId
+        self.endNodeId = endNodeId
+        self.coordinates = coordinates
+        self.roadClass = roadClass
+        self.refCode = refCode
+        self.name = name
+        self.isOneWay = isOneWay
+        self.isRoundabout = isRoundabout
+        self.surface = surface
+    }
+}
+
+public struct LocalRoadGraph: Codable, Hashable, Sendable {
+    public var edges: [RoadGraphEdge]
+    /// Edge IDs previously driven by the user (boosts MPP branch score).
+    public var userHistoryEdgeIds: Set<String>
+
+    public init(edges: [RoadGraphEdge] = [], userHistoryEdgeIds: Set<String> = []) {
+        self.edges = edges
+        self.userHistoryEdgeIds = userHistoryEdgeIds
+    }
+
+    public func outgoingCandidates(fromNodeId nodeId: String, excludingEdgeId: String) -> [(edge: RoadGraphEdge, reversed: Bool)] {
+        var result: [(RoadGraphEdge, Bool)] = []
+        for edge in edges where edge.id != excludingEdgeId {
+            if edge.startNodeId == nodeId {
+                result.append((edge, false))
+            } else if !edge.isOneWay && edge.endNodeId == nodeId {
+                result.append((edge, true))
+            }
+        }
+        return result
+    }
+}
+
+public struct FreeRideHorizon: Hashable, Sendable {
+    public var predictedEdgeIds: [String]
+    public var predictedHorizonMeters: Double
+    public var hasAmbiguousForkAhead: Bool
+    public var upcomingRoundaboutDistanceMeters: Double?
+    public var isPausedOnParkingOrOffRoad: Bool
+    public var paceNotes: [PaceNote]
+    public var triggeredCustomCalls: [TriggeredCustomCall]
+
+    public init(
+        predictedEdgeIds: [String],
+        predictedHorizonMeters: Double,
+        hasAmbiguousForkAhead: Bool,
+        upcomingRoundaboutDistanceMeters: Double?,
+        isPausedOnParkingOrOffRoad: Bool,
+        paceNotes: [PaceNote],
+        triggeredCustomCalls: [TriggeredCustomCall]
+    ) {
+        self.predictedEdgeIds = predictedEdgeIds
+        self.predictedHorizonMeters = predictedHorizonMeters
+        self.hasAmbiguousForkAhead = hasAmbiguousForkAhead
+        self.upcomingRoundaboutDistanceMeters = upcomingRoundaboutDistanceMeters
+        self.isPausedOnParkingOrOffRoad = isPausedOnParkingOrOffRoad
+        self.paceNotes = paceNotes
+        self.triggeredCustomCalls = triggeredCustomCalls
+    }
+}
+
+/// Mode 1 Free Ride real-time predictor:
+/// - Predicts the Most Probable Path (MPP) over a 400–800 m lookahead horizon using a weighted
+///   junction heuristic (route `ref`, name, road class, deflection angle, one-way, history).
+/// - Suppresses spam on roundabouts and parking lots.
+/// - Compiles live `.fast` Savitzky-Golay pace notes + evaluates global `CustomCallWaypoint`s.
+public struct FreeRideEngine: Sendable {
+    public var horizonMeters: Double
+    public var vehicle: VehicleProfile
+    public var grip: GripProfile
+    public var paceConfig: PaceNoteEngineConfig
+    private var waypointEngine: CustomCallTriggerEngine
+    private let pipeline = PaceNotePipeline()
+
+    public init(
+        horizonMeters: Double = 650.0,
+        vehicle: VehicleProfile = .sportRoadCar,
+        grip: GripProfile = .dryAsphalt,
+        paceConfig: PaceNoteEngineConfig = .freeRide,
+        audioLatencySeconds: Double = 0.25
+    ) {
+        self.horizonMeters = max(250.0, horizonMeters)
+        self.vehicle = vehicle
+        self.grip = grip
+        self.paceConfig = paceConfig
+        self.waypointEngine = CustomCallTriggerEngine(audioOutputLatencySeconds: audioLatencySeconds)
+    }
+
+    /// Evaluates the current fused vehicle pose against the sliding `LocalRoadGraph` and global custom waypoints.
+    public mutating func update(
+        pose: FusedVehicleState,
+        graph: LocalRoadGraph,
+        globalWaypoints: [CustomCallWaypoint] = []
+    ) -> FreeRideHorizon {
+        // 1. Evaluate global custom waypoints regardless of map-graph availability
+        let poseSnap = VehiclePoseSnapshot(
+            coordinate: pose.coordinate,
+            headingDegrees: pose.headingDegrees,
+            speedMPS: pose.speedMPS,
+            matchedRouteDistanceS: nil,
+            timestamp: pose.timestamp
+        )
+        let firedWaypoints = waypointEngine.evaluate(pose: poseSnap, waypoints: globalWaypoints)
+
+        // 2. Match vehicle onto nearest edge in the sliding graph
+        guard let matched = matchCurrentEdge(pose: pose, graph: graph) else {
+            return FreeRideHorizon(
+                predictedEdgeIds: [],
+                predictedHorizonMeters: 0.0,
+                hasAmbiguousForkAhead: false,
+                upcomingRoundaboutDistanceMeters: nil,
+                isPausedOnParkingOrOffRoad: true,
+                paceNotes: [],
+                triggeredCustomCalls: firedWaypoints
+            )
+        }
+
+        if matched.edge.roadClass == .serviceOrParking {
+            return FreeRideHorizon(
+                predictedEdgeIds: [matched.edge.id],
+                predictedHorizonMeters: 0.0,
+                hasAmbiguousForkAhead: false,
+                upcomingRoundaboutDistanceMeters: nil,
+                isPausedOnParkingOrOffRoad: true,
+                paceNotes: [],
+                triggeredCustomCalls: firedWaypoints
+            )
+        }
+
+        // 3. Walk Most Probable Path (MPP) forward up to `horizonMeters`
+        var pathPoints: [RawTrackPoint] = []
+        var visitedEdgeIds: [String] = [matched.edge.id]
+        var totalDist = 0.0
+        var ambiguousFork = false
+        var roundaboutDist: Double?
+
+        let startCoords = matched.reversed ? Array(matched.edge.coordinates.reversed()) : matched.edge.coordinates
+        let startIdx = min(matched.nearestVertexIndex, max(0, startCoords.count - 1))
+        for i in startIdx..<startCoords.count {
+            if let prev = pathPoints.last {
+                totalDist += GeoMath.haversineDistance(from: prev.coordinate, to: startCoords[i])
+            }
+            pathPoints.append(RawTrackPoint(coordinate: startCoords[i], surface: matched.edge.surface))
+        }
+
+        var currentEdge = matched.edge
+        var currentEndNode = matched.reversed ? matched.edge.startNodeId : matched.edge.endNodeId
+        var currentHeading = headingAtEnd(of: startCoords)
+
+        while totalDist < horizonMeters {
+            let candidates = graph.outgoingCandidates(fromNodeId: currentEndNode, excludingEdgeId: currentEdge.id)
+                .filter { !visitedEdgeIds.contains($0.edge.id) }
+            guard !candidates.isEmpty else { break }
+
+            // Score each candidate branch
+            var scored: [(edge: RoadGraphEdge, reversed: Bool, score: Double)] = []
+            for cand in candidates {
+                let coords = cand.reversed ? Array(cand.edge.coordinates.reversed()) : cand.edge.coordinates
+                let branchHeading = headingAtStart(of: coords)
+                let deflection = angularDiffDegrees(currentHeading, branchHeading)
+
+                var score = 0.0
+                if let refA = currentEdge.refCode, let refB = cand.edge.refCode, refA == refB {
+                    score += 40.0
+                }
+                if let nameA = currentEdge.name, let nameB = cand.edge.name, nameA == nameB {
+                    score += 22.0
+                }
+                score += Double(cand.edge.roadClass.rawValue) * 6.0
+                score -= deflection * 0.45 // penalize sharp turn-offs relative to straight continuation
+                if graph.userHistoryEdgeIds.contains(cand.edge.id) {
+                    score += 12.0
+                }
+                if cand.edge.roadClass == .serviceOrParking {
+                    score -= 35.0
+                }
+                scored.append((cand.edge, cand.reversed, score))
+            }
+            scored.sort { $0.score > $1.score }
+
+            if scored.count >= 2 && (scored[0].score - scored[1].score) < 8.0 {
+                ambiguousFork = true
+            }
+
+            let chosen = scored[0]
+            if chosen.edge.isRoundabout {
+                roundaboutDist = totalDist
+                break // Stop corner prediction at roundabout entry so we don't spam false turns!
+            }
+
+            visitedEdgeIds.append(chosen.edge.id)
+            let nextCoords = chosen.reversed ? Array(chosen.edge.coordinates.reversed()) : chosen.edge.coordinates
+            for pt in nextCoords.dropFirst() {
+                if let prev = pathPoints.last {
+                    totalDist += GeoMath.haversineDistance(from: prev.coordinate, to: pt)
+                }
+                pathPoints.append(RawTrackPoint(coordinate: pt, surface: chosen.edge.surface))
+                if totalDist >= horizonMeters { break }
+            }
+
+            currentEdge = chosen.edge
+            currentEndNode = chosen.reversed ? chosen.edge.startNodeId : chosen.edge.endNodeId
+            currentHeading = headingAtEnd(of: nextCoords)
+        }
+
+        guard pathPoints.count >= 4, totalDist >= 40.0 else {
+            return FreeRideHorizon(
+                predictedEdgeIds: visitedEdgeIds,
+                predictedHorizonMeters: totalDist,
+                hasAmbiguousForkAhead: ambiguousFork,
+                upcomingRoundaboutDistanceMeters: roundaboutDist,
+                isPausedOnParkingOrOffRoad: false,
+                paceNotes: [],
+                triggeredCustomCalls: firedWaypoints
+            )
+        }
+
+        // 4. Fast Mode 1 compilation (< 1 ms Savitzky-Golay)
+        let pkg = pipeline.compile(
+            name: "Free Ride MPP",
+            points: pathPoints,
+            vehicle: vehicle,
+            grip: grip,
+            config: paceConfig
+        )
+
+        return FreeRideHorizon(
+            predictedEdgeIds: visitedEdgeIds,
+            predictedHorizonMeters: totalDist,
+            hasAmbiguousForkAhead: ambiguousFork,
+            upcomingRoundaboutDistanceMeters: roundaboutDist,
+            isPausedOnParkingOrOffRoad: false,
+            paceNotes: pkg.paceNotes,
+            triggeredCustomCalls: firedWaypoints
+        )
+    }
+
+    // MARK: - Private Graph Matching Helpers
+
+    private func matchCurrentEdge(
+        pose: FusedVehicleState,
+        graph: LocalRoadGraph
+    ) -> (edge: RoadGraphEdge, reversed: Bool, nearestVertexIndex: Int)? {
+        guard !graph.edges.isEmpty else { return nil }
+        let proj = LocalENUProjection(origin: pose.coordinate)
+
+        var bestEdge: RoadGraphEdge?
+        var bestReversed = false
+        var bestVertex = 0
+        var bestCost = Double.greatestFiniteMagnitude
+
+        for edge in graph.edges where edge.coordinates.count >= 2 {
+            let enuPts = edge.coordinates.map { proj.toENU($0) }
+            for i in 0..<(enuPts.count - 1) {
+                let d = hypot(enuPts[i].east, enuPts[i].north)
+                guard d <= 45.0 else { continue }
+                let segHdg = GeoMath.compassHeadingDegrees(
+                    eastDelta: enuPts[i + 1].east - enuPts[i].east,
+                    northDelta: enuPts[i + 1].north - enuPts[i].north
+                )
+                let diffFwd = angularDiffDegrees(pose.headingDegrees, segHdg)
+                let diffRev = angularDiffDegrees(pose.headingDegrees, (segHdg + 180.0).truncatingRemainder(dividingBy: 360.0))
+
+                let costFwd = d + diffFwd * 0.35
+                if costFwd < bestCost {
+                    bestCost = costFwd
+                    bestEdge = edge
+                    bestReversed = false
+                    bestVertex = i
+                }
+                if !edge.isOneWay {
+                    let costRev = d + diffRev * 0.35
+                    if costRev < bestCost {
+                        bestCost = costRev
+                        bestEdge = edge
+                        bestReversed = true
+                        bestVertex = (enuPts.count - 1) - i
+                    }
+                }
+            }
+        }
+
+        guard let edge = bestEdge else { return nil }
+        return (edge, bestReversed, bestVertex)
+    }
+
+    private func headingAtStart(of coords: [GeoCoordinate]) -> Double {
+        guard coords.count >= 2 else { return 0.0 }
+        let proj = LocalENUProjection(origin: coords[0])
+        let p1 = proj.toENU(coords[1])
+        return GeoMath.compassHeadingDegrees(eastDelta: p1.east, northDelta: p1.north)
+    }
+
+    private func headingAtEnd(of coords: [GeoCoordinate]) -> Double {
+        guard coords.count >= 2 else { return 0.0 }
+        let a = coords[coords.count - 2]
+        let b = coords[coords.count - 1]
+        let proj = LocalENUProjection(origin: a)
+        let p1 = proj.toENU(b)
+        return GeoMath.compassHeadingDegrees(eastDelta: p1.east, northDelta: p1.north)
+    }
+
+    private func angularDiffDegrees(_ a: Double, _ b: Double) -> Double {
+        var d = (a - b).truncatingRemainder(dividingBy: 360.0)
+        if d > 180.0 { d -= 360.0 }
+        if d < -180.0 { d += 360.0 }
+        return abs(d)
+    }
+}
+
+// MARK: - Passive Trace Recorder (Free Ride -> Enriched Route)
+
+public struct PassiveTraceRecorder: Sendable {
+    public private(set) var isRecording: Bool = false
+    public private(set) var recordedPoints: [RawTrackPoint] = []
+    public var minSpacingMeters: Double = 4.0
+
+    public init(minSpacingMeters: Double = 4.0) {
+        self.minSpacingMeters = max(1.0, minSpacingMeters)
+    }
+
+    public mutating func start() {
+        recordedPoints.removeAll()
+        isRecording = true
+    }
+
+    public mutating func stop() -> [RawTrackPoint] {
+        isRecording = false
+        return recordedPoints
+    }
+
+    public mutating func record(state: FusedVehicleState) {
+        guard isRecording else { return }
+        if let last = recordedPoints.last {
+            guard GeoMath.haversineDistance(from: last.coordinate, to: state.coordinate) >= minSpacingMeters else {
+                return
+            }
+        }
+        recordedPoints.append(RawTrackPoint(coordinate: state.coordinate))
+    }
+}
