@@ -135,9 +135,9 @@ public enum PolylineResampler {
                 let bcx = c.east - b.east, bcy = c.north - b.north
                 let lab = hypot(abx, aby)
                 let lbc = hypot(bcx, bcy)
-                if lab > 1e-6 && lbc > 1e-6 && max(lab, lbc) < 4.0 {
+                if lab > 1e-6 && lbc > 1e-6 && min(lab, lbc) < 4.0 {
                     let cosAngle = (abx * bcx + aby * bcy) / (lab * lbc)
-                    if cosAngle < -0.965 { // > 165 deg instantaneous reversal over < 4 m
+                    if cosAngle < -0.965 { // > 165 deg instantaneous foldback glitch (< 4 m leg)
                         continue
                     }
                 }
