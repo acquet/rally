@@ -4,11 +4,10 @@ import Foundation
 import PaceNoteEngine
 import XCTest
 
-// MARK: - Thread-Safe Mock HTTP Client
+// MARK: - Actor-Isolated Mock HTTP Client (Swift 6 Strict Concurrency)
 
-final class MockHTTPClient: HTTPClient, @unchecked Sendable {
-    private let lock = NSLock()
-    private var handler: @Sendable (HTTPRequest) throws -> HTTPResponse
+actor MockHTTPClient: HTTPClient {
+    private let handler: @Sendable (HTTPRequest) throws -> HTTPResponse
     private var recordedRequests: [HTTPRequest] = []
 
     init(handler: @escaping @Sendable (HTTPRequest) throws -> HTTPResponse) {
@@ -16,17 +15,12 @@ final class MockHTTPClient: HTTPClient, @unchecked Sendable {
     }
 
     var requestCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return recordedRequests.count
+        recordedRequests.count
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-        lock.lock()
         recordedRequests.append(request)
-        let fn = handler
-        lock.unlock()
-        return try fn(request)
+        return try handler(request)
     }
 }
 
@@ -113,12 +107,14 @@ final class ProvidersAndLineOfSightTests: XCTestCase {
         XCTAssertTrue(res1.hazards.contains(where: { $0.type == .gravel }))
         XCTAssertTrue(res1.hazards.contains(where: { $0.type == .narrow }))
         XCTAssertTrue(res1.sampleAttributes[5].isForestShaded)
-        XCTAssertEqual(mockHTTP.requestCount, 1)
+        let count1 = await mockHTTP.requestCount
+        XCTAssertEqual(count1, 1)
 
         // Second call must hit cache without making any network call
         let res2 = await provider.enrich(coordinates: coords, distancesS: distances)
         XCTAssertEqual(res2.hazards.count, res1.hazards.count)
-        XCTAssertEqual(mockHTTP.requestCount, 1)
+        let count2 = await mockHTTP.requestCount
+        XCTAssertEqual(count2, 1)
     }
 
     func testCascadingElevationFallsBackCleanlyOnPartialIGNCoverage() async {
