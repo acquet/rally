@@ -12,7 +12,7 @@ final class SensorFusionTests: XCTestCase {
         // Phone mounted portrait upright: phone +Y points Vehicle Up (+Z),
         // phone -Z points Vehicle Forward (+X), phone -X points Vehicle Left (+Y).
         // Therefore gravity in phone coords is (0, -1, 0) g!
-        for i in 0..<25 {
+        for i in 0..<40 {
             calibrator.ingest(
                 imu: IMUSample(
                     timestamp: t0.addingTimeInterval(Double(i) * 0.02),
@@ -23,8 +23,8 @@ final class SensorFusionTests: XCTestCase {
         }
         XCTAssertEqual(calibrator.status.state, .gravityOnly)
 
-        // Simulate 4 crisp acceleration steps (+3 m/s² along vehicle forward = phone -Z)
-        for step in 0...5 {
+        // Simulate 8 crisp acceleration steps (+3 m/s² along vehicle forward = phone -Z)
+        for step in 0...8 {
             let t = t0.addingTimeInterval(2.0 + Double(step) * 0.5)
             let speed = 5.0 + Double(step) * 1.5 // +3.0 m/s²
             calibrator.ingestLongitudinalObservation(
