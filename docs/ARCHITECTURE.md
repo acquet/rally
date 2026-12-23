@@ -183,7 +183,7 @@ MODE 2 : TRAJET ENRICHI (Pré-calcul haute précision / Hors-ligne natif)
 | **Phase 2** | `Enrichment` (DAG, OSM, IGN/Copernicus, Soleil/Météo, Vision, Fusion, Éditeur, Dry-Run) | Élevée | **Livrée** |
 | **Phase 3** | `SensorFusion` (EKF, calibration axes, NMEA 0183, HMM, FreeRide MPP) | Très élevée | **Livrée** |
 | **Phase 4** | `AudioCoDriver` + `App/RallyCopilotApp` (Anticipation BT, Chunker, HUD OLED, Carte & Waypoints, `.ipa` CI) | Élevée | **Livrée** |
-| **Phase 5** | `Telemetry` (Portes géodésiques, interpolation, delta, exports) | Moyenne | À venir |
-| **Phase 6** | `RecceIMU` (DSP bosses, IRI, DBSCAN, annotations rapides) | Moyenne-Élevée | À venir |
+| **Phase 5** | `Telemetry` (Portes géodésiques, interpolation sous-seconde, delta, PB/Théorique, exports CSV/GPX/VBO) | Moyenne | **Livrée** |
+| **Phase 6** | `RecceIMU` (DSP bi-bande bosses, proxy IRI, DBSCAN multi-passages, tags rapides) | Moyenne-Élevée | **Livrée** |
 
 > **Note environnement de développement** : Les cibles algorithmiques pure-Swift (`CoreGeo`, `PaceNoteEngine`, `Telemetry`, `RecceIMU`) sont 100 % indépendantes d'UIKit/iOS SDK et exécutables via `swift test` sur macOS, Linux, Windows (avec la toolchain Swift 6) ou via le workflow GitHub Actions fourni (`.github/workflows/swift-ci.yml`). La compilation de l'application iOS complète (`RallyCopilotApp`) nécessitera Xcode 16+ sur macOS.

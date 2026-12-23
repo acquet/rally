@@ -16,9 +16,11 @@ let package = Package(
         .library(name: "Enrichment", targets: ["Enrichment"]),
         .library(name: "SensorFusion", targets: ["SensorFusion"]),
         .library(name: "AudioCoDriver", targets: ["AudioCoDriver"]),
+        .library(name: "Telemetry", targets: ["Telemetry"]),
+        .library(name: "RecceIMU", targets: ["RecceIMU"]),
     ],
     targets: [
-        // Phase 1: Pure-Swift Geodesy, Smoothing & Versioned Data Models
+        // Phase 1: Pure-Swift Geodesy, Smoothing, Versioned Models & Projects
         .target(
             name: "CoreGeo",
             dependencies: []
@@ -43,6 +45,16 @@ let package = Package(
             name: "AudioCoDriver",
             dependencies: ["CoreGeo", "PaceNoteEngine"]
         ),
+        // Phase 5: Geodesic Oriented Gates, Sub-Second Interpolation, Live Delta, PB/Theoretical & Exports
+        .target(
+            name: "Telemetry",
+            dependencies: ["CoreGeo"]
+        ),
+        // Phase 6: Dual-Band IMU Shock Detection, Rolling IRI Roughness Proxy & Multi-Pass DBSCAN
+        .target(
+            name: "RecceIMU",
+            dependencies: ["CoreGeo"]
+        ),
         // Unit Tests
         .testTarget(
             name: "CoreGeoTests",
@@ -66,6 +78,14 @@ let package = Package(
         .testTarget(
             name: "AudioCoDriverTests",
             dependencies: ["CoreGeo", "PaceNoteEngine", "AudioCoDriver"]
+        ),
+        .testTarget(
+            name: "TelemetryTests",
+            dependencies: ["CoreGeo", "Telemetry"]
+        ),
+        .testTarget(
+            name: "RecceIMUTests",
+            dependencies: ["CoreGeo", "RecceIMU"]
         ),
     ]
 )

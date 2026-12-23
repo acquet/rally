@@ -9,3 +9,5 @@ DerivedData/
 # Logs & temporary files
 *.log
 scripts/*.log
+dist/
+*.ipa

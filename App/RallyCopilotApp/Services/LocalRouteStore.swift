@@ -1,8 +1,9 @@
 import CoreGeo
 import Foundation
 
-/// Lightweight JSON persistence store in `Documents/RallyCopilot/` for offline
-/// `EnrichedRoutePackage` routes and global `CustomCallWaypoint` map pins.
+/// Offline persistence store in `Documents/RallyCopilot/` storing named `RallyProject` bundles
+/// (pre-downloaded Mode 2 routes + project custom waypoints + segments + runs + recce hazards)
+/// and optional always-active global waypoints.
 public actor LocalRouteStore {
     private let baseDirectory: URL
     private let encoder: JSONEncoder
@@ -23,21 +24,52 @@ public actor LocalRouteStore {
         self.decoder = dec
     }
 
-    private func ensureDirectories() {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: routesDirectory, withIntermediateDirectories: true)
-    }
-
-    private var routesDirectory: URL {
-        baseDirectory.appendingPathComponent("Routes", isDirectory: true)
+    private var projectsDirectory: URL {
+        baseDirectory.appendingPathComponent("Projects", isDirectory: true)
     }
 
     private var globalWaypointsURL: URL {
         baseDirectory.appendingPathComponent("global_waypoints.json")
     }
 
-    // MARK: - Global Custom Waypoints (Active in Free Ride & All Drives)
+    private func ensureDirectories() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: projectsDirectory, withIntermediateDirectories: true)
+    }
+
+    // MARK: - Named Rally Projects
+
+    public func saveProject(_ project: RallyProject) {
+        ensureDirectories()
+        let url = projectsDirectory.appendingPathComponent("\(project.id.uuidString).rallyproject.json")
+        guard let data = try? encoder.encode(project) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    public func loadProjects() -> [RallyProject] {
+        ensureDirectories()
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: projectsDirectory,
+            includingPropertiesForKeys: nil
+        ) else { return [] }
+
+        var list: [RallyProject] = []
+        for url in files where url.pathExtension == "json" {
+            if let data = try? Data(contentsOf: url),
+               let project = try? decoder.decode(RallyProject.self, from: data) {
+                list.append(project)
+            }
+        }
+        return list.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    public func deleteProject(id: UUID) {
+        let url = projectsDirectory.appendingPathComponent("\(id.uuidString).rallyproject.json")
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    // MARK: - Always-Active Global Waypoints (Optional)
 
     public func loadGlobalWaypoints() -> [CustomCallWaypoint] {
         guard let data = try? Data(contentsOf: globalWaypointsURL),
@@ -51,36 +83,5 @@ public actor LocalRouteStore {
         ensureDirectories()
         guard let data = try? encoder.encode(waypoints) else { return }
         try? data.write(to: globalWaypointsURL, options: .atomic)
-    }
-
-    // MARK: - Offline Enriched Route Packages
-
-    public func saveRoute(_ package: EnrichedRoutePackage) {
-        ensureDirectories()
-        let url = routesDirectory.appendingPathComponent("\(package.id.uuidString).rallyroute.json")
-        guard let data = try? encoder.encode(package) else { return }
-        try? data.write(to: url, options: .atomic)
-    }
-
-    public func loadSavedRoutes() -> [EnrichedRoutePackage] {
-        ensureDirectories()
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: routesDirectory,
-            includingPropertiesForKeys: nil
-        ) else { return [] }
-
-        var routes: [EnrichedRoutePackage] = []
-        for url in files where url.pathExtension == "json" {
-            if let data = try? Data(contentsOf: url),
-               let pkg = try? decoder.decode(EnrichedRoutePackage.self, from: data) {
-                routes.append(pkg)
-            }
-        }
-        return routes.sorted { $0.updatedAt > $1.updatedAt }
-    }
-
-    public func deleteRoute(id: UUID) {
-        let url = routesDirectory.appendingPathComponent("\(id.uuidString).rallyroute.json")
-        try? FileManager.default.removeItem(at: url)
     }
 }

@@ -4,11 +4,13 @@ import CoreMotion
 import Foundation
 import SensorFusion
 
-/// Bridges iOS `CLLocationManager` (1 Hz automotive navigation + background location) and
-/// `CMMotionManager` (50 Hz `CMDeviceMotion`) into `PhoneToVehicleCalibrator` + `VehicleEKF`.
-@MainActor
-public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDelegate {
-    private let locationManager = CLLocationManager()
+// MARK: - Non-Isolated CoreMotion Pump (Eliminates Swift 6 @MainActor Queue Assertion Crash)
+
+/// Dedicated non-`@MainActor` wrapper around `CMMotionManager`.
+/// Because `CMDeviceMotionHandler` executes on a background `OperationQueue`, declaring the
+/// closure inside a non-isolated type prevents Swift 6 from inserting an implicit
+/// `dispatch_assert_queue(main)` check that crashes on real iOS devices.
+private final class CoreMotionPump: @unchecked Sendable {
     private let motionManager = CMMotionManager()
     private let motionQueue: OperationQueue = {
         let q = OperationQueue()
@@ -18,16 +20,62 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         return q
     }()
 
+    func start(onSample: @escaping @Sendable (IMUSample) -> Void) {
+        guard motionManager.isDeviceMotionAvailable else { return }
+        if motionManager.isDeviceMotionActive {
+            motionManager.stopDeviceMotionUpdates()
+        }
+        motionManager.deviceMotionUpdateInterval = 1.0 / 50.0 // 50 Hz
+        motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: motionQueue) { motion, _ in
+            guard let motion else { return }
+            let g = 9.80665
+            let sample = IMUSample(
+                timestamp: Date(),
+                gravityG: Vector3D(x: motion.gravity.x, y: motion.gravity.y, z: motion.gravity.z),
+                userAccelerationMPS2: Vector3D(
+                    x: motion.userAcceleration.x * g,
+                    y: motion.userAcceleration.y * g,
+                    z: motion.userAcceleration.z * g
+                ),
+                rotationRateRadS: Vector3D(
+                    x: motion.rotationRate.x,
+                    y: motion.rotationRate.y,
+                    z: motion.rotationRate.z
+                )
+            )
+            onSample(sample)
+        }
+    }
+
+    func stop() {
+        if motionManager.isDeviceMotionActive {
+            motionManager.stopDeviceMotionUpdates()
+        }
+    }
+}
+
+// MARK: - iOS Location + IMU Sensor Fusion Manager
+
+/// Bridges iOS `CLLocationManager` (automotive navigation + background location) and
+/// 50 Hz `CoreMotionPump` into `PhoneToVehicleCalibrator` + `VehicleEKF`.
+@MainActor
+public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDelegate {
+    private let locationManager = CLLocationManager()
+    private let motionPump = CoreMotionPump()
+
     private var calibrator = PhoneToVehicleCalibrator()
     private var ekf = VehicleEKF()
     private var latestRawUserAccel = Vector3D.zero
     private var isRunning = false
+    private var imuPublishCounter = 0
 
     public var onStateUpdate: (@MainActor (FusedVehicleState, CalibrationStatus) -> Void)?
+    public var onHighRateCalibratedIMU: (@MainActor (Vector3D, Date) -> Void)?
     public var onAuthorizationChange: (@MainActor (CLAuthorizationStatus) -> Void)?
 
     public private(set) var authorizationStatus: CLAuthorizationStatus = .notDetermined
     public private(set) var latestState: FusedVehicleState?
+    public private(set) var latestHorizontalAccuracyMeters: Double?
     public private(set) var calibrationStatus: CalibrationStatus = CalibrationStatus(
         state: .uncalibrated,
         qualityScore: 0.0,
@@ -49,6 +97,16 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         locationManager.requestWhenInUseAuthorization()
     }
 
+    /// Requests a single GPS fix for map "Center on Me" even when not actively driving.
+    public func requestOneShotLocation() {
+        if authorizationStatus == .notDetermined {
+            locationManager.requestWhenInUseAuthorization()
+        }
+        if authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse {
+            locationManager.requestLocation()
+        }
+    }
+
     public func start() {
         guard !isRunning else { return }
         isRunning = true
@@ -56,19 +114,21 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         if authorizationStatus == .notDetermined {
             locationManager.requestWhenInUseAuthorization()
         }
-        if authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse {
-            locationManager.allowsBackgroundLocationUpdates = true
-            locationManager.showsBackgroundLocationIndicator = true
-        }
+        configureBackgroundLocationSafely()
         locationManager.startUpdatingLocation()
-        startMotionUpdates()
+
+        motionPump.start { [weak self] sample in
+            Task { @MainActor [weak self] in
+                self?.handleIMUSample(sample)
+            }
+        }
     }
 
     public func stop() {
         guard isRunning else { return }
         isRunning = false
         locationManager.stopUpdatingLocation()
-        motionManager.stopDeviceMotionUpdates()
+        motionPump.stop()
     }
 
     public func recalibrateMount() {
@@ -76,35 +136,19 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         calibrationStatus = calibrator.status
     }
 
-    private func startMotionUpdates() {
-        guard motionManager.isDeviceMotionAvailable else { return }
-        motionManager.deviceMotionUpdateInterval = 1.0 / 50.0 // 50 Hz
-        motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: motionQueue) { [weak self] motion, _ in
-            guard let motion else { return }
-            let g = 9.80665
-            let sample = IMUSample(
-                timestamp: Date(),
-                gravityG: Vector3D(x: motion.gravity.x, y: motion.gravity.y, z: motion.gravity.z),
-                userAccelerationMPS2: Vector3D(
-                    x: motion.userAcceleration.x * g,
-                    y: motion.userAcceleration.y * g,
-                    z: motion.userAcceleration.z * g
-                ),
-                rotationRateRadS: Vector3D(
-                    x: motion.rotationRate.x,
-                    y: motion.rotationRate.y,
-                    z: motion.rotationRate.z
-                )
-            )
-            Task { @MainActor [weak self] in
-                self?.handleIMUSample(sample)
-            }
+    private func configureBackgroundLocationSafely() {
+        guard authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse else {
+            return
+        }
+        let bgModes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        if bgModes.contains("location") {
+            locationManager.allowsBackgroundLocationUpdates = true
+            locationManager.showsBackgroundLocationIndicator = true
         }
     }
 
-    private var imuPublishCounter = 0
-
     private func handleIMUSample(_ sample: IMUSample) {
+        guard isRunning else { return }
         latestRawUserAccel = sample.userAccelerationMPS2
         let isStationary = (latestState?.speedMPS ?? 0.0) < 0.8
         calibrator.ingest(imu: sample, isVehicleStationary: isStationary)
@@ -113,7 +157,10 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         let vGyro = calibrator.toVehicleFrame(sample.rotationRateRadS)
         ekf.predict(vehicleAccelMPS2: vAccel, vehicleYawRateRadS: vGyro.z, timestamp: sample.timestamp)
 
-        // Publish UI/pipeline snapshots at ~10 Hz (every 5th 50 Hz tick) to protect battery & thermal budget
+        // Forward 50 Hz calibrated acceleration to RecceIMU road-shock detector
+        onHighRateCalibratedIMU?(vAccel, sample.timestamp)
+
+        // Publish UI/pipeline snapshots at ~10 Hz (every 5th 50 Hz tick)
         imuPublishCounter += 1
         if imuPublishCounter >= 5 {
             imuPublishCounter = 0
@@ -132,9 +179,11 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.authorizationStatus = status
-            if self.isRunning && (status == .authorizedAlways || status == .authorizedWhenInUse) {
-                self.locationManager.allowsBackgroundLocationUpdates = true
-                self.locationManager.showsBackgroundLocationIndicator = true
+            if self.isRunning {
+                self.configureBackgroundLocationSafely()
+                if status == .authorizedAlways || status == .authorizedWhenInUse {
+                    self.locationManager.startUpdatingLocation()
+                }
             }
             self.onAuthorizationChange?(status)
         }
@@ -161,7 +210,12 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         }
     }
 
+    public nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        // Non-fatal: CoreLocation can briefly fail indoors or before satellite lock; never crash.
+    }
+
     private func handleGPSFix(_ fix: GPSFix) {
+        latestHorizontalAccuracyMeters = fix.horizontalAccuracyMeters > 0 ? fix.horizontalAccuracyMeters : nil
         if fix.isSpeedValid {
             calibrator.ingestLongitudinalObservation(
                 gpsSpeedMPS: fix.speedMPS,

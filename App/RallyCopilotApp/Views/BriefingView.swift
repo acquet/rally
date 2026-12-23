@@ -3,6 +3,7 @@ import CoreGeo
 import Enrichment
 import PaceNoteEngine
 import SwiftUI
+import Telemetry
 import UniformTypeIdentifiers
 
 struct BriefingView: View {
@@ -21,16 +22,18 @@ struct BriefingView: View {
     var body: some View {
         NavigationStack {
             List {
-                // Actions Section
-                Section("Trajet & Enrichissement Mode 2") {
-                    if let pkg = appState.activePackage {
+                // Active Project Summary & Pre-Download
+                Section("Projet Actif & Pré-Téléchargement Mode 2") {
+                    if let proj = appState.activeProject {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(pkg.name)
+                            Text(proj.name)
                                 .font(.title3.bold())
-                            HStack(spacing: 14) {
-                                Label(String(format: "%.2f km", pkg.totalLengthMeters / 1000.0), systemImage: "road.lanes")
-                                Label("\(pkg.paceNotes.count) virages", systemImage: "arrow.triangle.turn.up.right.diamond")
-                                Label("\(pkg.customWaypoints.count) calls perso", systemImage: "mappin.and.ellipse")
+                            HStack(spacing: 12) {
+                                Label("\(proj.customWaypoints.count) waypoints", systemImage: "mappin.and.ellipse")
+                                if let pkg = proj.enrichedRoute {
+                                    Label(String(format: "%.2f km", pkg.totalLengthMeters / 1000.0), systemImage: "road.lanes")
+                                    Label("\(pkg.paceNotes.count) virages", systemImage: "arrow.triangle.turn.up.right.diamond")
+                                }
                             }
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -45,32 +48,19 @@ struct BriefingView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                    } else {
+                    } else if appState.activePackage != nil {
                         Button {
-                            Task { await appState.enrichActiveRouteOnline() }
+                            Task { await appState.preDownloadActiveProjectOnline() }
                         } label: {
-                            Label("Enrichir Mode 2 (OSM + IGN 1m + Météo + LOS 3D)", systemImage: "sparkles")
+                            Label("Pré-télécharger Mode 2 (OSM + IGN 1m + Météo + LOS 3D)", systemImage: "arrow.down.circle.fill")
                                 .font(.subheadline.bold())
                         }
-                        .disabled(appState.activePackage == nil)
                     }
 
-                    HStack {
-                        Button {
-                            showGPXImporter = true
-                        } label: {
-                            Label("Importer .GPX", systemImage: "doc.badge.plus")
-                        }
-                        .buttonStyle(.bordered)
-
-                        Spacer()
-
-                        Button {
-                            Task { await appState.loadBundledColDeTurini() }
-                        } label: {
-                            Label("Démo Turini", systemImage: "mountain.2.fill")
-                        }
-                        .buttonStyle(.bordered)
+                    Button {
+                        showGPXImporter = true
+                    } label: {
+                        Label("Importer / Remplacer un .GPX", systemImage: "doc.badge.plus")
                     }
 
                     if let err = appState.lastErrorMessage {
@@ -101,7 +91,7 @@ struct BriefingView: View {
                     }
                 }
 
-                // Speed & Elevation Profile Chart
+                // Speed & Elevation Profile Charts
                 if let pkg = appState.activePackage, pkg.samples.count >= 10 {
                     Section("Profil Vitesse Cible (km/h) & Altitude (m)") {
                         let strideStep = max(1, pkg.samples.count / 100)
@@ -121,7 +111,7 @@ struct BriefingView: View {
                             )
                             .foregroundStyle(.cyan)
                         }
-                        .frame(height: 130)
+                        .frame(height: 120)
 
                         Chart(points) { pt in
                             AreaMark(
@@ -136,7 +126,73 @@ struct BriefingView: View {
                             .foregroundStyle(.orange)
                         }
                         .chartYScale(domain: .automatic(includesZero: false))
-                        .frame(height: 110)
+                        .frame(height: 100)
+                    }
+                }
+
+                // Phase 5: Segments, Runs & CSV/GPX/VBO Export
+                if let proj = appState.activeProject, !proj.segmentRuns.isEmpty {
+                    let splitCount = proj.segments.first?.splitGates.count ?? 0
+                    let summary = SegmentTimerEngine.summarize(runs: proj.segmentRuns, splitCount: splitCount)
+
+                    Section("Télémétrie & Chronos (\(proj.segmentRuns.count) passages)") {
+                        if let pb = summary.personalBestTimeSeconds {
+                            HStack {
+                                Text("Personal Best (PB)")
+                                Spacer()
+                                Text(String(format: "%.2f s", pb))
+                                    .bold()
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        if let theo = summary.bestTheoreticalTimeSeconds {
+                            HStack {
+                                Text("Meilleur Théorique")
+                                Spacer()
+                                Text(String(format: "%.2f s", theo))
+                                    .bold()
+                                    .foregroundStyle(.cyan)
+                            }
+                        }
+                        ForEach(proj.segmentRuns.prefix(5)) { run in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(String(format: "%.2f s", run.totalTimeSeconds))
+                                        .font(.headline.monospacedDigit())
+                                    Spacer()
+                                    Text(String(format: "Moy %.0f km/h • Max %.0f km/h", run.averageSpeedMPS * 3.6, run.maxSpeedMPS * 3.6))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                HStack(spacing: 12) {
+                                    ShareLink("Export CSV", item: TelemetryExporter.exportCSV(run: run))
+                                        .font(.caption2.bold())
+                                    ShareLink("Export GPX", item: TelemetryExporter.exportGPX(run: run, segmentName: proj.name))
+                                        .font(.caption2.bold())
+                                    ShareLink("Export VBO", item: TelemetryExporter.exportVBO(run: run, segmentName: proj.name))
+                                        .font(.caption2.bold())
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Phase 6: Recce IMU Bumps & Road Quality
+                if let proj = appState.activeProject, !proj.recceHazards.isEmpty {
+                    Section("Recce IMU — Bosses & Chaussée (\(proj.recceHazards.count))") {
+                        ForEach(proj.recceHazards) { hz in
+                            HStack {
+                                Image(systemName: hz.verified ? "checkmark.seal.fill" : "waveform.path.ecg")
+                                    .foregroundStyle(hz.verified ? .green : .orange)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(hz.userNote ?? hz.type.rawValue.capitalized)
+                                        .font(.subheadline.weight(.medium))
+                                    Text(String(format: "Confiance %.0f %% • %.5f, %.5f", hz.confidence * 100, hz.latitude, hz.longitude))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -176,14 +232,14 @@ struct BriefingView: View {
                     }
                 }
             }
-            .navigationTitle("Briefing & Trajets")
+            .navigationTitle("Briefing & Télémétrie")
             .fileImporter(isPresented: $showGPXImporter, allowedContentTypes: gpxContentTypes) { result in
                 switch result {
                 case .success(let url):
                     let access = url.startAccessingSecurityScopedResource()
                     defer { if access { url.stopAccessingSecurityScopedResource() } }
                     if let data = try? Data(contentsOf: url) {
-                        Task { await appState.importGPXData(data, runOnlineEnrichment: false) }
+                        Task { await appState.attachGPXToActiveProject(data) }
                     }
                 case .failure(let error):
                     appState.lastErrorMessage = error.localizedDescription

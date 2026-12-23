@@ -27,9 +27,9 @@ struct MainTabView: View {
 
     var body: some View {
         TabView {
-            DriveHUDView(appState: appState)
+            ProjectsView(appState: appState)
                 .tabItem {
-                    Label("Conduite", systemImage: "gauge.with.needle.fill")
+                    Label("Projets", systemImage: "folder.fill")
                 }
 
             RouteMapWaypointsView(appState: appState)
@@ -37,9 +37,14 @@ struct MainTabView: View {
                     Label("Carte & Calls", systemImage: "map.fill")
                 }
 
+            DriveHUDView(appState: appState)
+                .tabItem {
+                    Label("Conduite", systemImage: "gauge.with.needle.fill")
+                }
+
             BriefingView(appState: appState)
                 .tabItem {
-                    Label("Briefing", systemImage: "list.bullet.rectangle.portrait")
+                    Label("Briefing", systemImage: "chart.xyaxis.line")
                 }
 
             SettingsView(appState: appState)
