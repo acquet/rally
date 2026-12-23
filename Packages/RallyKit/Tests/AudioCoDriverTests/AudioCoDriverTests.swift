@@ -75,7 +75,7 @@ final class AudioCoDriverTests: XCTestCase {
             category: .danger,
             priority: .critical,
             triggerMode: .fixedDistanceAhead(meters: 40.0),
-            snappedRouteDistanceS: 130.0
+            snappedRouteDistanceS: 135.0
         )
 
         let pkg = EnrichedRoutePackage(
@@ -109,13 +109,13 @@ final class AudioCoDriverTests: XCTestCase {
         XCTAssertEqual(fired1?.wasCompressedForUrgency, true)
         XCTAssertEqual(fired1?.text, "DROITE 2 !")
 
-        // 0.2 s later (while previous P1 call is still speaking!), P0 critical custom waypoint fires
-        // -> MUST PREEMPT immediately (interruptCurrent == true)!
+        // 0.2 s later at s = 97 m (38 m before pin <= 40 m threshold, while P1 call is still speaking!):
+        // P0 critical custom waypoint MUST PREEMPT immediately (interruptCurrent == true)!
         let wpPose = VehiclePoseSnapshot(
             coordinate: origin,
             headingDegrees: 0,
             speedMPS: 25.0,
-            matchedRouteDistanceS: 96.0,
+            matchedRouteDistanceS: 97.0,
             timestamp: t0.addingTimeInterval(0.2)
         )
         let fired2 = await scheduler.tick(pose: wpPose)
@@ -125,6 +125,7 @@ final class AudioCoDriverTests: XCTestCase {
 
         let history = await sink.spoken
         XCTAssertEqual(history.count, 2)
+        guard history.count == 2 else { return }
         XCTAssertTrue(history[1].interrupted)
     }
 }
