@@ -23,6 +23,31 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Arrière-plan & Carte") {
+                    Toggle("Afficher le trafic en direct", isOn: $appState.showTraffic)
+                        .tint(.cyan)
+
+                    HStack {
+                        Text("Navigation écran éteint")
+                        Spacer()
+                        let bgActive = appState.sensorManager.authorizationStatus == .authorizedAlways
+                            || appState.sensorManager.authorizationStatus == .authorizedWhenInUse
+                        Text(bgActive ? "Actif" : "GPS requis")
+                            .font(.caption.bold())
+                            .foregroundStyle(bgActive ? .green : .orange)
+                    }
+
+                    if appState.sensorManager.authorizationStatus == .authorizedWhenInUse {
+                        Button {
+                            appState.sensorManager.requestAlwaysAuthorization()
+                        } label: {
+                            Label("Autoriser « Toujours » (arrière-plan)", systemImage: "location.fill.viewfinder")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.cyan)
+                        }
+                    }
+                }
+
                 Section("Voix Copilote Naturelle (Français)") {
                     HStack {
                         Text("Voix active")

@@ -12,11 +12,12 @@ public struct InstalledVoiceOption: Identifiable, Hashable, Sendable {
 
 /// iOS `AVAudioSession` + `AVSpeechSynthesizer` co-driver voice output tuned for
 /// natural, fluid French cadence with neural Premium/Enhanced voice auto-selection,
-/// smooth punctuation normalization, Bluetooth A2DP ducking, and P0 priority preemption.
+/// smooth punctuation normalization, Bluetooth A2DP ducking, interruption recovery,
+/// automatic un-ducking between calls, and background/lock-screen reliability.
 @MainActor
-public final class IOSAudioOutput: CoDriverSpeechOutput {
+public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
-    private var isSessionConfigured = false
+    private var isCategoryConfigured = false
 
     /// User-selected voice identifier (persisted). Nil = auto-select best French neural voice.
     public var selectedVoiceIdentifier: String? {
@@ -41,12 +42,15 @@ public final class IOSAudioOutput: CoDriverSpeechOutput {
     }
     public var languageCode: String = "fr-FR"
 
-    public init() {
+    public override init() {
         self.selectedVoiceIdentifier = UserDefaults.standard.string(forKey: "rally.voiceIdentifier")
         let savedRate = UserDefaults.standard.float(forKey: "rally.speechRate")
         if savedRate >= 0.40 && savedRate <= 0.65 {
             self.baseSpeechRate = savedRate
         }
+        super.init()
+        synthesizer.delegate = self
+        observeAudioSessionNotifications()
     }
 
     /// Lists installed French voices sorted from highest neural quality (Premium -> Enhanced -> Standard).
@@ -89,18 +93,20 @@ public final class IOSAudioOutput: CoDriverSpeechOutput {
     }
 
     public func configureAudioSession() {
-        guard !isSessionConfigured else { return }
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(
-                .playback,
-                mode: .voicePrompt,
-                options: [.duckOthers, .allowBluetoothA2DP, .mixWithOthers]
-            )
+            if !isCategoryConfigured {
+                try session.setCategory(
+                    .playback,
+                    mode: .voicePrompt,
+                    options: [.duckOthers, .allowBluetoothA2DP, .mixWithOthers]
+                )
+                isCategoryConfigured = true
+            }
             try session.setActive(true)
-            isSessionConfigured = true
         } catch {
-            // Non-fatal; AVSpeechSynthesizer still speaks on default audio route.
+            // Reset flag so the next call retries category configuration cleanly after interruptions/lock-screen
+            isCategoryConfigured = false
         }
     }
 
@@ -141,6 +147,57 @@ public final class IOSAudioOutput: CoDriverSpeechOutput {
     public func stopAll() async {
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
+        }
+        deactivateDuckingIfIdle()
+    }
+
+    // MARK: - AVSpeechSynthesizerDelegate (Swift 6 nonisolated -> MainActor)
+
+    public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.deactivateDuckingIfIdle()
+        }
+    }
+
+    public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.deactivateDuckingIfIdle()
+        }
+    }
+
+    private func deactivateDuckingIfIdle() {
+        guard !synthesizer.isSpeaking else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    // MARK: - Interruption & Media Reset Recovery
+
+    private func observeAudioSessionNotifications() {
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let typeRaw = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
+            let optionsRaw = (notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if typeRaw == AVAudioSession.InterruptionType.ended.rawValue,
+                   AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume) {
+                    self.configureAudioSession()
+                }
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isCategoryConfigured = false
+                self?.configureAudioSession()
+            }
         }
     }
 

@@ -13,6 +13,7 @@ struct RallyCopilotApp: App {
 }
 
 struct MainTabView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable var appState: RallyAppState
 
     var body: some View {
@@ -24,6 +25,16 @@ struct MainTabView: View {
                 }
         }
         .tint(.cyan)
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .background, .inactive:
+                appState.handleAppMovedToBackground()
+            case .active:
+                appState.handleAppReturnedToForeground()
+            @unknown default:
+                break
+            }
+        }
         .sheet(isPresented: $appState.showSettingsSheet) {
             SettingsView(appState: appState)
                 .preferredColorScheme(.dark)

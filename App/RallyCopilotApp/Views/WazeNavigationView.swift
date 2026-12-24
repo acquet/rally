@@ -182,6 +182,35 @@ struct WazeNavigationView: View {
                 }
             }
 
+            // Fixed Radar / Speed-Camera Pins (OSM + demo in UITestMode)
+            ForEach(appState.routeSpeedCameras) { cam in
+                Annotation(cam.label, coordinate: CLLocationCoordinate2D(latitude: cam.coordinate.latitude, longitude: cam.coordinate.longitude)) {
+                    VStack(spacing: 1) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.black.opacity(0.90))
+                                .frame(width: 28, height: 28)
+                            Circle()
+                                .stroke(Color.orange, lineWidth: 2)
+                                .frame(width: 28, height: 28)
+                            Image(systemName: "camera.metering.center.weighted")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.orange)
+                        }
+                        if let limit = cam.maxSpeedKmh {
+                            Text("\(limit)")
+                                .font(.system(size: 9, weight: .black, design: .rounded))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(.white, in: Capsule())
+                                .overlay(Capsule().stroke(.red, lineWidth: 1.5))
+                        }
+                    }
+                    .shadow(color: .black.opacity(0.6), radius: 4)
+                }
+            }
+
             // Directional Waze-style Vehicle Chevron
             if let car = activeCarCoordinate {
                 Annotation("", coordinate: CLLocationCoordinate2D(latitude: car.latitude, longitude: car.longitude)) {
@@ -204,7 +233,7 @@ struct WazeNavigationView: View {
                 }
             }
         }
-        .mapStyle(.standard(elevation: .realistic, emphasis: .muted))
+        .mapStyle(.standard(elevation: .realistic, emphasis: .muted, pointsOfInterest: .excludingAll, showsTraffic: appState.showTraffic))
         .onMapCameraChange(frequency: .continuous) { context in
             let c = context.region.center
             mapCenterCoordinate = GeoCoordinate(latitude: c.latitude, longitude: c.longitude)
@@ -289,7 +318,7 @@ struct WazeNavigationView: View {
                 let coords = (remaining.count >= 2 ? remaining : samples).map {
                     GeoCoordinate(latitude: $0.latitude, longitude: $0.longitude)
                 }
-                if let region = boundingRegion(for: coords, paddingFactor: 2.05, southShiftRatio: -0.02) {
+                if let region = boundingRegion(for: coords, paddingFactor: 2.15, southShiftRatio: -0.10) {
                     cameraPosition = .region(region)
                 }
             } else {
@@ -330,6 +359,7 @@ struct WazeNavigationView: View {
         HStack(spacing: 8) {
             gpsStatusBadge
             Spacer()
+            trafficToggleCircleButton(identifier: "trafficToggleButton")
             muteCircleButton(identifier: "audioToggleButton")
             settingsCircleButton
         }
@@ -337,9 +367,9 @@ struct WazeNavigationView: View {
 
     private var idleBottomSection: some View {
         VStack(spacing: 10) {
-            // Speedometer & Recenter row above bottom search card
+            // Speed Cluster (Speedometer + French Speed Sign) & Recenter row above bottom search card
             HStack(alignment: .bottom) {
-                speedometerBubble
+                speedClusterView
                 Spacer()
                 if !isFollowingUser {
                     recenterCapsuleButton
@@ -572,19 +602,26 @@ struct WazeNavigationView: View {
                 // Selected Route Summary Metrics
                 if let cand = appState.selectedCandidate {
                     let cornerCount = appState.activePackage?.paceNotes.count ?? 0
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(formatDuration(cand.durationSeconds))
                             .font(.title2.weight(.black))
                             .foregroundStyle(.green)
+                            .lineLimit(1)
                         Text(formatDistance(cand.distanceMeters))
                             .font(.subheadline.bold())
                             .foregroundStyle(.white)
-                        Text("• \(cornerCount) virages")
+                            .lineLimit(1)
+                        Text("• \(cornerCount) vir.")
                             .font(.caption.bold())
                             .foregroundStyle(.cyan)
-                        Spacer()
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        if appState.trafficStatus != .unknown {
+                            trafficStatusPill
+                        }
                         Text("\(Int(cand.sinuosityDegPerKm))°/km")
-                            .font(.caption.bold().monospacedDigit())
+                            .font(.caption2.bold().monospacedDigit())
+                            .lineLimit(1)
                             .foregroundStyle(.yellow)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
@@ -636,20 +673,21 @@ struct WazeNavigationView: View {
 
     private var navigatingTopGuidanceStack: some View {
         VStack(spacing: 6) {
-            // Mini top strip: Mode/GPS pill + Mute + Settings
-            HStack(spacing: 8) {
+            // Mini top strip: Mode/GPS pill + Traffic status + Controls
+            HStack(spacing: 6) {
                 if appState.isSimulatedDrive {
                     Button {
                         appState.toggleSimulationSpeed()
                     } label: {
                         HStack(spacing: 5) {
                             Circle().fill(.yellow).frame(width: 7, height: 7)
-                            Text("SIMULATION \(Int(appState.simulationSpeedMultiplier))x")
+                            Text("SIM \(Int(appState.simulationSpeedMultiplier))x")
                                 .font(.caption2.bold().monospacedDigit())
                                 .foregroundStyle(.yellow)
+                                .lineLimit(1)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
                         .background(.black.opacity(0.84), in: Capsule())
                         .overlay(Capsule().stroke(.yellow.opacity(0.5), lineWidth: 1))
                     }
@@ -657,7 +695,12 @@ struct WazeNavigationView: View {
                     gpsStatusBadge
                 }
 
-                Spacer()
+                if appState.trafficStatus != .unknown {
+                    trafficStatusPill
+                }
+
+                Spacer(minLength: 2)
+                trafficToggleCircleButton(identifier: "navTrafficToggleButton")
                 muteCircleButton(identifier: "navAudioToggleButton")
                 settingsCircleButton
             }
@@ -680,13 +723,18 @@ struct WazeNavigationView: View {
                 .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.2), lineWidth: 1))
             }
 
+            // Fixed Radar / Speed Camera Alert Banner (takes slot above ENSUITE when approaching)
+            if let radar = appState.upcomingSpeedCamera {
+                upcomingRadarBanner(camera: radar.camera, distanceMeters: radar.distanceMeters)
+            }
+
             // Turn-by-turn GPS instruction strip
             if let navStep = appState.upcomingNavigationStep {
                 turnByTurnGPSStrip(navStep)
             }
 
-            // Next corner preview ("ENSUITE")
-            if let nextNote = appState.nextPaceNotePreview {
+            // Next corner preview ("ENSUITE") — hidden temporarily while radar alert is shown to keep 3D road clear
+            if appState.upcomingSpeedCamera == nil, let nextNote = appState.nextPaceNotePreview {
                 ensuiteNextCornerStrip(nextNote)
             }
         }
@@ -694,7 +742,7 @@ struct WazeNavigationView: View {
 
     private var navigatingFloatingControls: some View {
         HStack(alignment: .bottom) {
-            speedometerBubble
+            speedClusterView
             Spacer()
             VStack(spacing: 8) {
                 if !isFollowingUser {
@@ -720,43 +768,62 @@ struct WazeNavigationView: View {
     }
 
     private var navigatingBottomTripBar: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(formatDuration(appState.remainingDurationSeconds))
-                        .font(.title3.weight(.black))
-                        .foregroundStyle(.green)
-                        .lineLimit(1)
-                    Text(formatDistance(appState.remainingDistanceMeters))
-                        .font(.subheadline.bold().monospacedDigit())
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
+        VStack(spacing: 8) {
+            // Compact Speed Telemetry Strip (Moy / Max / Alt / Pente)
+            HStack(spacing: 10) {
+                telemetryStat(icon: "speedometer", label: "Moy", value: "\(appState.tripAverageSpeedKmh) km/h", tint: .cyan)
+                telemetryStat(icon: "flame.fill", label: "Max", value: "\(appState.tripMaxSpeedKmh) km/h", tint: .orange)
+                if let alt = appState.currentAltitudeMeters {
+                    telemetryStat(icon: "mountain.2.fill", label: "Alt", value: "\(alt) m", tint: .white)
                 }
-                if let eta = appState.estimatedArrivalDate {
-                    Text("Arrivée \(formatTime(eta))")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                if let slope = appState.currentSlopePercent {
+                    let sign = slope > 0 ? "+" : ""
+                    telemetryStat(icon: "arrow.up.right", label: "Pente", value: "\(sign)\(slope)%", tint: abs(slope) >= 7 ? .yellow : .secondary)
                 }
+                Spacer(minLength: 0)
             }
+            .padding(.horizontal, 2)
 
-            Spacer(minLength: 4)
+            Divider().overlay(Color.white.opacity(0.14))
 
-            Button {
-                appState.stopNavigation()
-            } label: {
-                Label("Arrêter", systemImage: "stop.fill")
-                    .font(.subheadline.bold())
-                    .lineLimit(1)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(formatDuration(appState.remainingDurationSeconds))
+                            .font(.title3.weight(.black))
+                            .foregroundStyle(.green)
+                            .lineLimit(1)
+                        Text(formatDistance(appState.remainingDistanceMeters))
+                            .font(.subheadline.bold().monospacedDigit())
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    if let eta = appState.estimatedArrivalDate {
+                        Text("Arrivée \(formatTime(eta))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    appState.stopNavigation()
+                } label: {
+                    Label("Arrêter", systemImage: "stop.fill")
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .accessibilityIdentifier("stopNavButton")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .accessibilityIdentifier("stopNavButton")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .background(.black.opacity(0.90), in: RoundedRectangle(cornerRadius: 22))
         .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.18), lineWidth: 1))
         .shadow(color: .black.opacity(0.6), radius: 10)
@@ -764,21 +831,141 @@ struct WazeNavigationView: View {
 
     // MARK: - Shared HUD Components
 
-    private var speedometerBubble: some View {
-        let kmh = Int((appState.currentSpeedMPS * 3.6).rounded())
-        return VStack(spacing: -2) {
-            Text("\(kmh)")
-                .font(.system(size: 24, weight: .black, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.white)
-            Text("km/h")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(.secondary)
+    private var speedClusterView: some View {
+        let kmh = appState.currentSpeedKmh
+        let overLimit = appState.isOverSpeedLimit
+        return HStack(alignment: .bottom, spacing: 8) {
+            VStack(spacing: -2) {
+                Text("\(kmh)")
+                    .font(.system(size: 24, weight: .black, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(overLimit ? .red : .white)
+                Text("km/h")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(overLimit ? .red.opacity(0.9) : .secondary)
+            }
+            .frame(width: 62, height: 62)
+            .background(.black.opacity(0.90), in: Circle())
+            .overlay(
+                Circle().stroke(
+                    overLimit ? Color.red : (appState.isNavigating ? Color.cyan : Color.white.opacity(0.28)),
+                    lineWidth: overLimit ? 3 : 2
+                )
+            )
+            .shadow(color: overLimit ? .red.opacity(0.65) : .black.opacity(0.55), radius: overLimit ? 10 : 6)
+
+            if let limit = appState.currentSpeedLimitKmh {
+                speedLimitSign(limit: limit, size: 46)
+                    .shadow(color: .black.opacity(0.55), radius: 6)
+            }
         }
-        .frame(width: 62, height: 62)
-        .background(.black.opacity(0.88), in: Circle())
-        .overlay(Circle().stroke(appState.isNavigating ? Color.cyan : Color.white.opacity(0.28), lineWidth: 2))
-        .shadow(color: .black.opacity(0.55), radius: 6)
+    }
+
+    private func speedLimitSign(limit: Int, size: CGFloat) -> some View {
+        ZStack {
+            Circle()
+                .fill(.white)
+                .frame(width: size, height: size)
+            Circle()
+                .stroke(.red, lineWidth: max(3.0, size * 0.10))
+                .frame(width: size, height: size)
+            Text("\(limit)")
+                .font(.system(size: size * 0.40, weight: .black, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.black)
+                .minimumScaleFactor(0.75)
+                .lineLimit(1)
+        }
+    }
+
+    private var trafficStatusPill: some View {
+        let (label, color, icon): (String, Color, String) = switch appState.trafficStatus {
+        case .fluid: ("Fluide", .green, "car.2.fill")
+        case .moderate(let d): ("+\(d)m", .orange, "car.2.fill")
+        case .heavy(let d): ("+\(d)m", .red, "exclamationmark.triangle.fill")
+        case .unknown: ("", .clear, "car.2.fill")
+        }
+        return HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .bold))
+            Text(label)
+                .font(.caption2.bold().monospacedDigit())
+                .lineLimit(1)
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.black.opacity(0.86), in: Capsule())
+        .overlay(Capsule().stroke(color.opacity(0.5), lineWidth: 1))
+    }
+
+    private func trafficToggleCircleButton(identifier: String) -> some View {
+        Button {
+            appState.toggleTraffic()
+        } label: {
+            Image(systemName: "car.2.fill")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(appState.showTraffic ? .cyan : .secondary)
+                .frame(width: 38, height: 38)
+                .background(.black.opacity(0.84), in: Circle())
+                .overlay(Circle().stroke(appState.showTraffic ? .cyan.opacity(0.7) : .white.opacity(0.22), lineWidth: 1.2))
+        }
+        .accessibilityIdentifier(identifier)
+        .accessibilityLabel(appState.showTraffic ? "Masquer le trafic" : "Afficher le trafic")
+    }
+
+    private func telemetryStat(icon: String, label: String, value: String, tint: Color) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(tint)
+            Text(label)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+        .minimumScaleFactor(0.80)
+    }
+
+    private func upcomingRadarBanner(camera: SpeedCameraAlert, distanceMeters: Double) -> some View {
+        let dist = max(0, Int((distanceMeters / 10.0).rounded()) * 10)
+        return HStack(spacing: 10) {
+            Image(systemName: "camera.metering.center.weighted")
+                .font(.callout.bold())
+                .foregroundStyle(.orange)
+                .frame(width: 28, height: 28)
+                .background(.orange.opacity(0.2), in: Circle())
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("ZONE RADAR")
+                    .font(.caption.weight(.black))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                Text(camera.maxSpeedKmh.map { "Limitation \($0) km/h" } ?? "Contrôle vitesse")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if let limit = camera.maxSpeedKmh {
+                speedLimitSign(limit: limit, size: 30)
+            }
+
+            Text("\(dist) m")
+                .font(.callout.weight(.heavy).monospacedDigit())
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.black.opacity(0.92), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(.orange, lineWidth: 1.8))
     }
 
     private var recenterCapsuleButton: some View {
@@ -935,14 +1122,25 @@ struct WazeNavigationView: View {
                         .font(.system(size: 24, weight: .heavy, design: .monospaced))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    if note.brakingLevel == .hardBrake || note.brakingLevel == .brake {
-                        Text(note.brakingLevel == .hardBrake ? "GROS FREIN" : "FREIN")
-                            .font(.system(size: 10, weight: .black))
-                            .lineLimit(1)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(note.brakingLevel == .hardBrake ? .red : .orange, in: Capsule())
-                            .foregroundStyle(.white)
+                    HStack(spacing: 4) {
+                        if let targetKmh = appState.recommendedCornerSpeedKmh {
+                            Text("\(targetKmh) km/h")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.white.opacity(0.16), in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        if note.brakingLevel == .hardBrake || note.brakingLevel == .brake {
+                            Text(note.brakingLevel == .hardBrake ? "GROS FREIN" : "FREIN")
+                                .font(.system(size: 10, weight: .black))
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(note.brakingLevel == .hardBrake ? .red : .orange, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
                     }
                 }
             }

@@ -66,6 +66,8 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     private var latestCompassHeadingDegrees: Double?
     private var isRunning = false
     private var isPassiveTracking = false
+    private var isBackgroundKeepAliveActive = false
+    private var backgroundActivitySession: CLBackgroundActivitySession?
     private var imuPublishCounter = 0
 
     public var onStateUpdate: (@MainActor (FusedVehicleState, CalibrationStatus) -> Void)?
@@ -97,6 +99,11 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
 
     public func requestPermissions() {
         locationManager.requestWhenInUseAuthorization()
+    }
+
+    /// Requests optional "Always" authorization so background navigation works without relying solely on the temporary pill.
+    public func requestAlwaysAuthorization() {
+        locationManager.requestAlwaysAuthorization()
     }
 
     /// Prompts iOS for temporary Full Accuracy ("Position exacte") if the user had Reduced Accuracy on.
@@ -137,6 +144,44 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         }
     }
 
+    /// Ensures iOS keeps the app & audio co-driver alive in the background and when the screen is locked
+    /// using `CLBackgroundActivitySession` (iOS 17+) alongside `allowsBackgroundLocationUpdates`.
+    public func ensureBackgroundNavigationActive() {
+        isBackgroundKeepAliveActive = true
+        if backgroundActivitySession == nil {
+            backgroundActivitySession = CLBackgroundActivitySession()
+        }
+        configureBackgroundLocationSafely()
+        if authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse {
+            locationManager.startUpdatingLocation()
+            if CLLocationManager.headingAvailable() {
+                locationManager.startUpdatingHeading()
+            }
+        }
+    }
+
+    /// Explicitly ends background tracking allowance when navigation stops.
+    public func stopBackgroundNavigation() {
+        isBackgroundKeepAliveActive = false
+        backgroundActivitySession?.invalidate()
+        backgroundActivitySession = nil
+        let bgModes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        if bgModes.contains("location") {
+            locationManager.allowsBackgroundLocationUpdates = false
+            locationManager.showsBackgroundLocationIndicator = false
+        }
+    }
+
+    /// Keeps simulation mode alive in background / lock-screen without spinning up the 50 Hz IMU pump.
+    public func startSimulationKeepAlive() {
+        isRunning = false
+        motionPump.stop()
+        if authorizationStatus == .notDetermined {
+            locationManager.requestWhenInUseAuthorization()
+        }
+        ensureBackgroundNavigationActive()
+    }
+
     public func start() {
         guard !isRunning else { return }
         isRunning = true
@@ -145,11 +190,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
             locationManager.requestWhenInUseAuthorization()
         }
         requestFullAccuracyIfNeeded()
-        configureBackgroundLocationSafely()
-        locationManager.startUpdatingLocation()
-        if CLLocationManager.headingAvailable() {
-            locationManager.startUpdatingHeading()
-        }
+        ensureBackgroundNavigationActive()
 
         motionPump.start { [weak self] sample in
             Task { @MainActor [weak self] in
@@ -159,14 +200,9 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     }
 
     public func stop() {
-        guard isRunning else { return }
         isRunning = false
         motionPump.stop()
-        let bgModes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
-        if bgModes.contains("location") {
-            locationManager.allowsBackgroundLocationUpdates = false
-            locationManager.showsBackgroundLocationIndicator = false
-        }
+        stopBackgroundNavigation()
         if !isPassiveTracking {
             locationManager.stopUpdatingLocation()
             locationManager.stopUpdatingHeading()
@@ -191,6 +227,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         if bgModes.contains("location") {
             locationManager.allowsBackgroundLocationUpdates = true
             locationManager.showsBackgroundLocationIndicator = true
+            locationManager.pausesLocationUpdatesAutomatically = false
         }
     }
 
@@ -231,11 +268,10 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
             guard let self else { return }
             self.authorizationStatus = status
             self.isReducedAccuracy = reduced
-            if self.isRunning {
-                self.configureBackgroundLocationSafely()
-            }
-            if (self.isRunning || self.isPassiveTracking),
-               (status == .authorizedAlways || status == .authorizedWhenInUse) {
+            if self.isRunning || self.isBackgroundKeepAliveActive {
+                self.ensureBackgroundNavigationActive()
+            } else if self.isPassiveTracking,
+                      (status == .authorizedAlways || status == .authorizedWhenInUse) {
                 self.locationManager.startUpdatingLocation()
                 if CLLocationManager.headingAvailable() {
                     self.locationManager.startUpdatingHeading()

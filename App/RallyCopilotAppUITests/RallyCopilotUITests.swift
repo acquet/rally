@@ -25,6 +25,7 @@ final class RallyCopilotUITests: XCTestCase {
         // 1. Idle Waze Map (centered on Col de Turini, southern France)
         let whereToButton = app.buttons["whereToButton"]
         XCTAssertTrue(whereToButton.waitForExistence(timeout: 10.0), "Button 'whereToButton' (Où allez-vous ?) must exist")
+        XCTAssertTrue(app.buttons["trafficToggleButton"].exists, "Traffic toggle button must exist on idle map")
         sleep(2)
         captureScreenshot(named: "01_waze_map_idle", outputDir: screenshotOutputDir)
 
@@ -47,10 +48,10 @@ final class RallyCopilotUITests: XCTestCase {
         // 4. Start Simulated Car Drive in 3D Heading-Up Mode
         startSimButton.tap()
         dismissSystemAlertsIfPresent()
-        sleep(4)
+        sleep(3)
         captureScreenshot(named: "04_nav_3d_driving_1", outputDir: screenshotOutputDir)
 
-        // Let the car continue deeper into the corner sequence
+        // Let the car continue deeper into the corner & radar sequence
         sleep(5)
         captureScreenshot(named: "05_nav_3d_driving_2", outputDir: screenshotOutputDir)
 

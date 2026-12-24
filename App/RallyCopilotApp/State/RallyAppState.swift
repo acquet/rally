@@ -34,10 +34,18 @@ public final class RallyAppState {
     public let sensorManager = IOSLocationAndMotionManager()
     public let routePlanner = RoutePlannerService()
     public let placeSearch = PlaceSearchService()
+    private let sessionStore = NavigationSessionStore()
+    private let roadContextService = RoadContextService()
 
     private let scheduler: CoDriverScheduler
     private var routeMatcher = RouteMapMatcher()
     private var dryRunTask: Task<Void, Never>?
+    private var roadContextTask: Task<Void, Never>?
+    private var trafficTask: Task<Void, Never>?
+    private var nearbyContextTask: Task<Void, Never>?
+    private var lastNearbyFetchDate: Date = .distantPast
+    private var lastSessionPersistDate: Date = .distantPast
+    private var alertedCameraIds: Set<String> = []
     private var offRouteSecondsCounter: Double = 0.0
     private var isRerouting: Bool = false
 
@@ -50,6 +58,21 @@ public final class RallyAppState {
     public var isPlanningRoute: Bool = false
     public var activePackage: EnrichedRoutePackage?
     public var lastErrorMessage: String?
+
+    // MARK: - Map, Traffic, Speed Limit & Radar Context
+    public var showTraffic: Bool = {
+        if UserDefaults.standard.object(forKey: "rally.showTraffic") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "rally.showTraffic")
+    }() {
+        didSet {
+            UserDefaults.standard.set(showTraffic, forKey: "rally.showTraffic")
+        }
+    }
+    public var trafficStatus: TrafficStatus = .unknown
+    public var sampleSpeedLimitsKmh: [Int?] = []
+    public var idleRoadSpeedLimitKmh: Int?
+    public var routeSpeedCameras: [SpeedCameraAlert] = []
+    public var upcomingSpeedCamera: (camera: SpeedCameraAlert, distanceMeters: Double)?
 
     // MARK: - Simulation & Audio Controls
     public var isSimulatedDrive: Bool = false
@@ -73,10 +96,17 @@ public final class RallyAppState {
     public var currentSpeedMPS: Double = 0.0
     public var currentHeadingDegrees: Double = 0.0
     public var currentDistanceS: Double = 0.0
+    public var currentAltitudeMeters: Int?
+    public var currentSlopePercent: Int?
     public var currentGPSAccuracyMeters: Double?
     public var isReducedGPSAccuracy: Bool = false
     public var trackingHealth: TrackingHealth = .nominal
     public var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
+
+    // Trip Speed Telemetry
+    public var tripMaxSpeedMPS: Double = 0.0
+    private var tripSpeedSumMPS: Double = 0.0
+    private var tripSpeedSampleCount: Int = 0
 
     public var upcomingPaceNote: PaceNote?
     public var distanceToUpcomingNote: Double?
@@ -87,7 +117,7 @@ public final class RallyAppState {
 
     public let isUITestMode: Bool
 
-    // MARK: - Computed Trip Metrics
+    // MARK: - Computed Trip & HUD Metrics
 
     public var selectedCandidate: PlannedRouteCandidate? {
         if let id = selectedCandidateId,
@@ -99,6 +129,41 @@ public final class RallyAppState {
 
     public var isNavigating: Bool {
         navigationPhase == .navigating
+    }
+
+    public var currentSpeedKmh: Int {
+        Int((currentSpeedMPS * 3.6).rounded())
+    }
+
+    public var currentSpeedLimitKmh: Int? {
+        if (navigationPhase == .previewingRoute || navigationPhase == .navigating),
+           let pkg = activePackage,
+           !sampleSpeedLimitsKmh.isEmpty,
+           sampleSpeedLimitsKmh.count == pkg.samples.count {
+            if let idx = nearestSampleIndex(atS: currentDistanceS, in: pkg.samples),
+               let limit = sampleSpeedLimitsKmh[idx] {
+                return limit
+            }
+        }
+        return idleRoadSpeedLimitKmh
+    }
+
+    public var isOverSpeedLimit: Bool {
+        guard let limit = currentSpeedLimitKmh else { return false }
+        return currentSpeedKmh > limit + 3
+    }
+
+    public var recommendedCornerSpeedKmh: Int? {
+        upcomingPaceNote.map { Int(($0.targetSpeedMPS * 3.6).rounded()) }
+    }
+
+    public var tripMaxSpeedKmh: Int {
+        Int((tripMaxSpeedMPS * 3.6).rounded())
+    }
+
+    public var tripAverageSpeedKmh: Int {
+        guard tripSpeedSampleCount > 0 else { return 0 }
+        return Int(((tripSpeedSumMPS / Double(tripSpeedSampleCount)) * 3.6).rounded())
     }
 
     public var locationPermissionDenied: Bool {
@@ -120,7 +185,6 @@ public final class RallyAppState {
         if let cand = selectedCandidate, cand.durationSeconds > 1.0 {
             return cand.durationSeconds * ratio
         }
-        // Fallback average 55 km/h (~15.3 m/s) for winding roads
         return remainingDistanceMeters / 15.3
     }
 
@@ -141,14 +205,43 @@ public final class RallyAppState {
             let turiniStart = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1590.0)
             self.currentCoordinate = turiniStart
             self.displayCoordinate = turiniStart
+            self.currentAltitudeMeters = 1590
             self.currentGPSAccuracyMeters = 4.0
             self.simulationSpeedMultiplier = 2.0
+            self.idleRoadSpeedLimitKmh = 70
             self.placeSearch.updateRegion(around: turiniStart)
         }
 
         setupSensorCallbacks()
         observeThermalState()
         sensorManager.startPassiveTracking()
+
+        // Restore any active navigation session evicted from RAM by iOS in background
+        if !isUITestMode, let snapshot = sessionStore.loadValid() {
+            resumeRestoredNavigation(snapshot: snapshot)
+        }
+    }
+
+    // MARK: - App ScenePhase Lifecycle (Background / Lock-Screen Continuity)
+
+    public func handleAppMovedToBackground() {
+        if isNavigating {
+            persistActiveSession(force: true)
+            sensorManager.ensureBackgroundNavigationActive()
+        }
+    }
+
+    public func handleAppReturnedToForeground() {
+        UIApplication.shared.isIdleTimerDisabled = isNavigating
+        if isNavigating {
+            if isSimulatedDrive {
+                sensorManager.startSimulationKeepAlive()
+            } else {
+                sensorManager.ensureBackgroundNavigationActive()
+            }
+        } else {
+            sensorManager.startPassiveTracking()
+        }
     }
 
     // MARK: - Route Planning (Valhalla OSM -> OSRM -> Apple MKDirections -> Demo Fallback in UITest)
@@ -162,6 +255,10 @@ public final class RallyAppState {
         plannedCandidates = []
         selectedCandidateId = nil
         activePackage = nil
+        sampleSpeedLimitsKmh = []
+        routeSpeedCameras = []
+        upcomingSpeedCamera = nil
+        trafficStatus = .unknown
         currentDistanceS = 0.0
 
         defer { isPlanningRoute = false }
@@ -241,10 +338,16 @@ public final class RallyAppState {
             stopNavigation()
             return
         }
+        roadContextTask?.cancel()
+        trafficTask?.cancel()
         plannedCandidates = []
         selectedCandidateId = nil
         activePackage = nil
         destinationStop = nil
+        sampleSpeedLimitsKmh = []
+        routeSpeedCameras = []
+        upcomingSpeedCamera = nil
+        trafficStatus = .unknown
         upcomingPaceNote = nil
         distanceToUpcomingNote = nil
         nextPaceNotePreview = nil
@@ -266,13 +369,18 @@ public final class RallyAppState {
         dryRunTask = nil
         lastErrorMessage = nil
         activeSpokenBanner = nil
+        alertedCameraIds.removeAll()
         offRouteSecondsCounter = 0.0
         currentDistanceS = 0.0
+        tripMaxSpeedMPS = 0.0
+        tripSpeedSumMPS = 0.0
+        tripSpeedSampleCount = 0
         isSimulatedDrive = simulated
         navigationPhase = .navigating
         UIApplication.shared.isIdleTimerDisabled = true
         audioOutput.configureAudioSession()
         refreshUpcomingFeatures(atS: 0.0)
+        persistActiveSession(force: true)
 
         Task {
             await scheduler.updateConfig(audioConfig)
@@ -280,8 +388,8 @@ public final class RallyAppState {
         }
 
         if simulated {
-            sensorManager.stop() // Stop active IMU/background updates while simulating
-            startDryRunPlayback(package: pkg)
+            sensorManager.startSimulationKeepAlive()
+            startDryRunPlayback(package: pkg, startingAtS: 0.0)
         } else {
             routeMatcher.reset()
             sensorManager.start()
@@ -291,13 +399,25 @@ public final class RallyAppState {
     public func stopNavigation() {
         dryRunTask?.cancel()
         dryRunTask = nil
+        roadContextTask?.cancel()
+        trafficTask?.cancel()
+        sessionStore.clear()
         sensorManager.stop() // Returns to passive foreground GPS tracking
         UIApplication.shared.isIdleTimerDisabled = false
         isSimulatedDrive = false
         activeSpokenBanner = nil
+        alertedCameraIds.removeAll()
         offRouteSecondsCounter = 0.0
         currentDistanceS = 0.0
         currentSpeedMPS = 0.0
+        tripMaxSpeedMPS = 0.0
+        tripSpeedSumMPS = 0.0
+        tripSpeedSampleCount = 0
+        currentSlopePercent = nil
+        sampleSpeedLimitsKmh = []
+        routeSpeedCameras = []
+        upcomingSpeedCamera = nil
+        trafficStatus = .unknown
         upcomingPaceNote = nil
         distanceToUpcomingNote = nil
         nextPaceNotePreview = nil
@@ -318,6 +438,10 @@ public final class RallyAppState {
         isMuted.toggle()
     }
 
+    public func toggleTraffic() {
+        showTraffic.toggle()
+    }
+
     public func toggleSimulationSpeed() {
         simulationSpeedMultiplier = simulationSpeedMultiplier >= 1.9 ? 1.0 : 2.0
     }
@@ -328,12 +452,95 @@ public final class RallyAppState {
         compileActivePackage(from: cand, name: destinationStop?.label ?? cand.label)
         if isNavigating, let pkg = activePackage {
             await scheduler.loadRoute(pkg, notationSystem: notationSystem)
+            persistActiveSession(force: true)
         }
+    }
+
+    // MARK: - Session Restore
+
+    private func resumeRestoredNavigation(snapshot: ActiveNavigationSnapshot) {
+        let reconstructedCandidate = PlannedRouteCandidate(
+            label: snapshot.routeLabel,
+            sourceRouter: "Session restaurée",
+            points: snapshot.activePackage.samples.map {
+                RawTrackPoint(coordinate: GeoCoordinate(latitude: $0.latitude, longitude: $0.longitude, altitude: $0.elevation))
+            },
+            navigationSteps: snapshot.activePackage.navigationSteps,
+            distanceMeters: snapshot.activePackage.totalLengthMeters,
+            durationSeconds: snapshot.estimatedTotalDurationSeconds,
+            sinuosityDegPerKm: snapshot.sinuosityDegPerKm,
+            isSmallRoadsChoice: snapshot.isSmallRoadsChoice
+        )
+
+        destinationStop = snapshot.destinationStop
+        preferSmallRoads = snapshot.preferSmallRoads
+        activePackage = snapshot.activePackage
+        plannedCandidates = [reconstructedCandidate]
+        selectedCandidateId = reconstructedCandidate.id
+        currentDistanceS = snapshot.currentDistanceS
+        isSimulatedDrive = snapshot.isSimulatedDrive
+        tripMaxSpeedMPS = snapshot.tripMaxSpeedMPS
+        tripSpeedSumMPS = snapshot.tripSpeedSumMPS
+        tripSpeedSampleCount = snapshot.tripSpeedSampleCount
+
+        if let idx = nearestSampleIndex(atS: snapshot.currentDistanceS, in: snapshot.activePackage.samples) {
+            let sPt = snapshot.activePackage.samples[idx]
+            let coord = GeoCoordinate(latitude: sPt.latitude, longitude: sPt.longitude, altitude: sPt.elevation)
+            currentCoordinate = coord
+            displayCoordinate = coord
+            currentHeadingDegrees = sPt.headingDegrees
+            currentAltitudeMeters = Int(sPt.elevation.rounded())
+        }
+
+        navigationPhase = .navigating
+        UIApplication.shared.isIdleTimerDisabled = true
+        audioOutput.configureAudioSession()
+        refreshUpcomingFeatures(atS: snapshot.currentDistanceS)
+        refreshRouteContextAndTraffic(for: snapshot.activePackage, candidate: reconstructedCandidate)
+
+        Task {
+            await scheduler.updateConfig(audioConfig)
+            await scheduler.loadRoute(snapshot.activePackage, notationSystem: notationSystem)
+        }
+
+        if snapshot.isSimulatedDrive {
+            sensorManager.startSimulationKeepAlive()
+            startDryRunPlayback(package: snapshot.activePackage, startingAtS: snapshot.currentDistanceS)
+        } else {
+            routeMatcher.reset()
+            sensorManager.start()
+        }
+    }
+
+    private func persistActiveSession(force: Bool) {
+        guard isNavigating,
+              let dest = destinationStop,
+              let pkg = activePackage else { return }
+        let now = Date()
+        guard force || now.timeIntervalSince(lastSessionPersistDate) >= 5.0 else { return }
+        lastSessionPersistDate = now
+
+        let snapshot = ActiveNavigationSnapshot(
+            destinationStop: dest,
+            activePackage: pkg,
+            routeLabel: selectedCandidate?.label ?? dest.label,
+            estimatedTotalDurationSeconds: selectedCandidate?.durationSeconds ?? (pkg.totalLengthMeters / 15.3),
+            sinuosityDegPerKm: selectedCandidate?.sinuosityDegPerKm ?? 0.0,
+            isSmallRoadsChoice: selectedCandidate?.isSmallRoadsChoice ?? preferSmallRoads,
+            currentDistanceS: currentDistanceS,
+            isSimulatedDrive: isSimulatedDrive,
+            preferSmallRoads: preferSmallRoads,
+            tripMaxSpeedMPS: tripMaxSpeedMPS,
+            tripSpeedSumMPS: tripSpeedSumMPS,
+            tripSpeedSampleCount: tripSpeedSampleCount,
+            savedAt: now
+        )
+        sessionStore.save(snapshot)
     }
 
     // MARK: - Dry-Run Simulation Loop
 
-    private func startDryRunPlayback(package pkg: EnrichedRoutePackage) {
+    private func startDryRunPlayback(package pkg: EnrichedRoutePackage, startingAtS: Double) {
         dryRunTask = Task { [weak self] in
             guard let self else { return }
             await self.scheduler.updateConfig(self.audioConfig)
@@ -355,14 +562,18 @@ public final class RallyAppState {
                 frameIntervalSimSeconds: 0.20
             ) {
                 if Task.isCancelled { break }
+                if frame.s < startingAtS { continue }
+
                 self.currentCoordinate = frame.coordinate
                 self.displayCoordinate = frame.coordinate
                 self.currentHeadingDegrees = frame.headingDegrees
                 self.currentSpeedMPS = frame.speedMPS
                 self.currentDistanceS = frame.s
                 self.trackingHealth = .nominal
+                self.recordTripSpeedSample(frame.speedMPS)
 
                 self.refreshUpcomingFeatures(atS: frame.s)
+                self.persistActiveSession(force: false)
 
                 let pose = VehiclePoseSnapshot(
                     coordinate: frame.coordinate,
@@ -388,6 +599,7 @@ public final class RallyAppState {
         sensorManager.onStateUpdate = { [weak self] fused, _ in
             guard let self else { return }
             // During active simulation, ignore real GPS fixes so they don't hijack the simulated car
+            // (CoreLocation stays active solely as the OS background keep-alive anchor!)
             if self.navigationPhase == .navigating && self.isSimulatedDrive {
                 return
             }
@@ -397,17 +609,22 @@ public final class RallyAppState {
             self.isReducedGPSAccuracy = self.sensorManager.isReducedAccuracy
             self.trackingHealth = fused.health
             self.placeSearch.updateRegion(around: fused.coordinate)
+            if let alt = fused.coordinate.altitude {
+                self.currentAltitudeMeters = Int(alt.rounded())
+            }
 
             guard self.navigationPhase == .navigating, !self.isSimulatedDrive else {
-                // Passive tracking keeps the Waze map, chevron, heading, and speedometer alive!
+                // Passive tracking keeps the Waze map, chevron, heading, speedometer, and nearby speed sign alive!
                 self.displayCoordinate = fused.coordinate
                 self.currentSpeedMPS = fused.speedMPS
                 self.currentHeadingDegrees = fused.headingDegrees
+                self.maybeRefreshNearbyIdleContext(around: fused.coordinate)
                 return
             }
 
             self.currentSpeedMPS = fused.speedMPS
             self.currentHeadingDegrees = fused.headingDegrees
+            self.recordTripSpeedSample(fused.speedMPS)
 
             var matchedS: Double?
             if let pkg = self.activePackage,
@@ -439,6 +656,8 @@ public final class RallyAppState {
             } else {
                 self.displayCoordinate = fused.coordinate
             }
+
+            self.persistActiveSession(force: false)
 
             let pose = VehiclePoseSnapshot(
                 coordinate: fused.coordinate,
@@ -485,8 +704,92 @@ public final class RallyAppState {
                 self.routeMatcher.reset()
                 if let pkg = self.activePackage {
                     await self.scheduler.loadRoute(pkg, notationSystem: self.notationSystem)
+                    self.persistActiveSession(force: true)
                 }
             }
+        }
+    }
+
+    // MARK: - Speed Limits, Fixed Radars & Live Traffic Fetching
+
+    private func refreshRouteContextAndTraffic(for pkg: EnrichedRoutePackage, candidate: PlannedRouteCandidate) {
+        roadContextTask?.cancel()
+        trafficTask?.cancel()
+
+        let samples = pkg.samples
+        let origin = pkg.origin
+        let isUITest = isUITestMode
+
+        roadContextTask = Task { [weak self] in
+            guard let self else { return }
+            let ctx = await self.roadContextService.fetchRouteContext(samples: samples, origin: origin)
+            if Task.isCancelled { return }
+
+            var limits = ctx.sampleSpeedLimitsKmh
+            var cameras = ctx.speedCameras
+
+            // In UITestMode, guarantee deterministic road-sign & radar visibility if public APIs return empty on CI
+            if isUITest {
+                if !limits.contains(where: { $0 != nil }) {
+                    limits = Array(repeating: 70, count: samples.count)
+                }
+                if cameras.isEmpty,
+                   let demoPt = samples.first(where: { $0.s >= 220.0 }) ?? samples.dropFirst(samples.count / 5).first {
+                    cameras = [
+                        SpeedCameraAlert(
+                            id: "demo-turini-radar",
+                            coordinate: GeoCoordinate(latitude: demoPt.latitude, longitude: demoPt.longitude),
+                            maxSpeedKmh: 70,
+                            snappedRouteS: demoPt.s,
+                            label: "Zone radar • 70 km/h"
+                        ),
+                    ]
+                }
+            }
+
+            self.sampleSpeedLimitsKmh = limits
+            self.routeSpeedCameras = cameras
+            self.refreshUpcomingFeatures(atS: self.currentDistanceS)
+        }
+
+        if let first = samples.first, let last = samples.last {
+            let start = GeoCoordinate(latitude: first.latitude, longitude: first.longitude)
+            let dest = GeoCoordinate(latitude: last.latitude, longitude: last.longitude)
+            let baseline = candidate.durationSeconds
+            let avoidHw = preferSmallRoads
+            let avoidT = avoidTolls
+
+            trafficTask = Task { [weak self] in
+                guard let self else { return }
+                let status = await self.roadContextService.fetchLiveTrafficStatus(
+                    from: start,
+                    to: dest,
+                    baselineDurationSeconds: baseline,
+                    avoidHighways: avoidHw,
+                    avoidTolls: avoidT
+                )
+                if Task.isCancelled { return }
+                if status == .unknown && isUITest {
+                    self.trafficStatus = .fluid
+                } else {
+                    self.trafficStatus = status
+                }
+            }
+        }
+    }
+
+    private func maybeRefreshNearbyIdleContext(around coord: GeoCoordinate) {
+        guard !isUITestMode, navigationPhase == .idle else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastNearbyFetchDate) >= 25.0 else { return }
+        lastNearbyFetchDate = now
+        nearbyContextTask?.cancel()
+        nearbyContextTask = Task { [weak self] in
+            guard let self else { return }
+            guard let ctx = await self.roadContextService.fetchNearbyContext(around: coord) else { return }
+            if Task.isCancelled || self.navigationPhase != .idle { return }
+            self.idleRoadSpeedLimitKmh = ctx.speedLimitKmh
+            self.routeSpeedCameras = ctx.nearbyCameras
         }
     }
 
@@ -516,6 +819,7 @@ public final class RallyAppState {
         activePackage = pkg
         currentDistanceS = 0.0
         refreshUpcomingFeatures(atS: 0.0)
+        refreshRouteContextAndTraffic(for: pkg, candidate: candidate)
     }
 
     private func makeDemoColDeTuriniCandidate(labelOverride: String?) -> PlannedRouteCandidate? {
@@ -559,7 +863,6 @@ public final class RallyAppState {
             ),
         ]
 
-        // Realistic average speed ~48 km/h (13.3 m/s) for a tight mountain stage
         let estDuration = max(60.0, totalDist / 13.3)
         return PlannedRouteCandidate(
             label: labelOverride ?? "Col de Turini (Démo)",
@@ -573,7 +876,24 @@ public final class RallyAppState {
         )
     }
 
+    private func recordTripSpeedSample(_ speedMPS: Double) {
+        if speedMPS > tripMaxSpeedMPS {
+            tripMaxSpeedMPS = speedMPS
+        }
+        if speedMPS >= 1.5 {
+            tripSpeedSumMPS += speedMPS
+            tripSpeedSampleCount += 1
+        }
+    }
+
     private func refreshUpcomingFeatures(atS s: Double) {
+        if let samples = activePackage?.samples,
+           let idx = nearestSampleIndex(atS: s, in: samples) {
+            let sPt = samples[idx]
+            currentAltitudeMeters = Int(sPt.elevation.rounded())
+            currentSlopePercent = Int((sPt.slope * 100.0).rounded())
+        }
+
         if let notes = activePackage?.paceNotes,
            let idx = notes.firstIndex(where: { $0.distanceEnd >= s }) {
             let current = notes[idx]
@@ -594,6 +914,56 @@ public final class RallyAppState {
             upcomingNavigationStep = nil
             distanceToUpcomingNavStep = nil
         }
+
+        // Fixed radar / speed-camera countdown within 650 m ahead
+        let upcomingCam = routeSpeedCameras
+            .compactMap { cam -> (SpeedCameraAlert, Double)? in
+                guard let camS = cam.snappedRouteS else { return nil }
+                let dist = camS - s
+                guard dist >= 0.0 && dist <= 650.0 else { return nil }
+                return (cam, dist)
+            }
+            .min { $0.1 < $1.1 }
+        upcomingSpeedCamera = upcomingCam
+
+        if isNavigating, let (cam, dist) = upcomingCam, dist <= 480.0, !alertedCameraIds.contains(cam.id) {
+            alertedCameraIds.insert(cam.id)
+            let rounded = max(50, Int((dist / 50.0).rounded()) * 50)
+            let msg: String
+            if let limit = cam.maxSpeedKmh {
+                msg = "Attention, zone de contrôle à \(limit) kilomètres heure dans \(rounded) mètres"
+            } else {
+                msg = "Attention, zone radar dans \(rounded) mètres"
+            }
+            let announcement = SpokenAnnouncement(
+                priority: .p1TightCorner,
+                text: msg,
+                urgentShortText: "Zone radar",
+                estimatedDurationSeconds: 2.5,
+                featureDistanceS: cam.snappedRouteS ?? s + dist
+            )
+            Task { [weak self] in
+                await self?.audioOutput.speak(announcement, interruptCurrent: false)
+            }
+        }
+    }
+
+    private func nearestSampleIndex(atS s: Double, in samples: [RoadSample]) -> Int? {
+        guard !samples.isEmpty else { return nil }
+        var lo = 0
+        var hi = samples.count - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if samples[mid].s < s {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo > 0 && abs(samples[lo - 1].s - s) < abs(samples[lo].s - s) {
+            return lo - 1
+        }
+        return lo
     }
 
     private func observeThermalState() {
