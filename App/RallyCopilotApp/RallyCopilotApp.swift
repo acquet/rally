@@ -23,8 +23,20 @@ struct MainTabView: View {
                 .tabItem {
                     Label("Navigation", systemImage: "location.north.fill")
                 }
+
+            SavedRoutesView(appState: appState)
+                .tag(AppTab.routes)
+                .tabItem {
+                    Label("Itinéraires", systemImage: "map.fill")
+                }
+
+            ChronoSegmentsView(appState: appState)
+                .tag(AppTab.chrono)
+                .tabItem {
+                    Label("Chrono", systemImage: "stopwatch.fill")
+                }
         }
-        .tint(.cyan)
+        .tint(appState.hudConfig.accentTheme.color)
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .background, .inactive:
@@ -49,6 +61,14 @@ struct MainTabView: View {
         }
         .sheet(isPresented: $appState.showRoadbookSheet) {
             RouteRoadbookSheet(appState: appState)
+                .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $appState.showHUDCustomizerSheet) {
+            HUDCustomizerSheet(appState: appState)
+                .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $appState.showMapTemplateSheet) {
+            MapTemplateSheet(appState: appState)
                 .preferredColorScheme(.dark)
         }
     }

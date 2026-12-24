@@ -2,10 +2,10 @@ import Foundation
 import XCTest
 
 /// Automated iOS Simulator UI & Car-Drive Simulation Test Suite for RallyCopilot.
-/// Verifies idle map + speed limit sign + quick report button, destination search,
-/// route preview with detour/roadbook chips, Roadbook sheet, 3D heading-up simulated drive
-/// with radar & telemetry & progress bar, Quick Report sheet, 2D overview framing,
-/// and Settings GPS/IMU diagnostics + Voice sheet.
+/// Verifies idle map + weather micro-pill + map template picker, route preview,
+/// 3D heading-up simulated drive, pan detach & recenter magnet-lock,
+/// Itinéraires tab (offline enriched route), Chrono tab (segment live simulation),
+/// and full HUD Customizer sheet.
 final class RallyCopilotUITests: XCTestCase {
     @MainActor
     func testFullAppJourneyAndSimulatedCarDrive() throws {
@@ -24,94 +24,96 @@ final class RallyCopilotUITests: XCTestCase {
 
         dismissSystemAlertsIfPresent()
 
-        // 1. Idle Waze Map (centered on Col de Turini, southern France)
+        // 1. Idle Waze Map + Weather micro-pill
         let whereToButton = app.buttons["whereToButton"]
         XCTAssertTrue(whereToButton.waitForExistence(timeout: 10.0), "Button 'whereToButton' must exist")
-        XCTAssertTrue(app.buttons["trafficToggleButton"].exists, "Traffic toggle button must exist on idle map")
-        XCTAssertTrue(app.buttons["quickReportButton"].exists, "Quick report '+' button must exist on idle map")
+        XCTAssertTrue(app.buttons["mapTemplateButton"].exists, "Map template button must exist")
         sleep(2)
         captureScreenshot(named: "01_waze_map_idle", outputDir: screenshotOutputDir)
 
-        // 2. Destination Search Sheet
+        // 2. Map Template Picker Sheet
+        app.buttons["mapTemplateButton"].tap()
+        let hybridBtn = app.buttons["mapTemplate_hybridSatellite"]
+        XCTAssertTrue(hybridBtn.waitForExistence(timeout: 4.0), "Map template picker must appear")
+        sleep(1)
+        captureScreenshot(named: "02_map_template_picker", outputDir: screenshotOutputDir)
+        let okBtn = app.buttons["OK"]
+        if okBtn.exists { okBtn.tap() }
+
+        // 3. Search Destination & Preview Route (with Enregistrer chip)
         whereToButton.tap()
         let sospelButton = app.buttons["quickDestSospelButton"]
         XCTAssertTrue(sospelButton.waitForExistence(timeout: 6.0), "Destination search sheet must appear")
-        sleep(1)
-        captureScreenshot(named: "02_destination_search", outputDir: screenshotOutputDir)
-
-        // 3. Calculate Route (Col de Turini -> Sospel) & Route Preview
         sospelButton.tap()
         let startSimButton = app.buttons["startSimNavButton"]
         XCTAssertTrue(startSimButton.waitForExistence(timeout: 18.0), "Route preview 'Simuler' button must appear")
         sleep(2)
         captureScreenshot(named: "03_route_preview", outputDir: screenshotOutputDir)
 
-        // 4. Open Roadbook Sheet to inspect compiled corner notes
-        let roadbookButton = app.buttons["roadbookButton"]
-        XCTAssertTrue(roadbookButton.waitForExistence(timeout: 4.0), "Roadbook 'Notes' button must exist")
-        roadbookButton.tap()
-        sleep(1)
-        captureScreenshot(named: "04_route_roadbook", outputDir: screenshotOutputDir)
-        let closeRoadbook = app.buttons["Fermer"]
-        if closeRoadbook.waitForExistence(timeout: 3.0) {
-            closeRoadbook.tap()
-        }
-
-        // 5. Start Simulated Car Drive in 3D Heading-Up Mode
-        XCTAssertTrue(startSimButton.waitForExistence(timeout: 4.0), "Simuler button must be visible after closing Roadbook")
+        // 4. Start Simulated Car Drive in 3D Heading-Up Mode with Weather HUD
         startSimButton.tap()
         dismissSystemAlertsIfPresent()
         sleep(3)
-        captureScreenshot(named: "05_nav_3d_driving_1", outputDir: screenshotOutputDir)
+        captureScreenshot(named: "04_nav_3d_driving_weather_hud", outputDir: screenshotOutputDir)
 
-        // 5b. Pan map manually -> verify camera detaches & 'Recentrer' appears, then tap 'Recentrer' to magnet-lock 3D heading-up
+        // 5. Pan map manually -> verify 'Recentrer' appears, then tap 'Recentrer' to magnet-lock
         let dragStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: 0.52))
         let dragEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.82, dy: 0.65))
         dragStart.press(forDuration: 0.05, thenDragTo: dragEnd)
         let recenterBtn = app.buttons["recenterButton"]
         XCTAssertTrue(recenterBtn.waitForExistence(timeout: 4.0), "Dragging the map must reveal 'recenterButton'")
-        captureScreenshot(named: "05b_nav_panned_recenter", outputDir: screenshotOutputDir)
-
         recenterBtn.tap()
         sleep(2)
         XCTAssertFalse(recenterBtn.exists, "Tapping 'Recentrer' must re-lock camera onto vehicle heading")
-        captureScreenshot(named: "05c_nav_recentered_3d", outputDir: screenshotOutputDir)
+        captureScreenshot(named: "05_nav_panned_and_recentered", outputDir: screenshotOutputDir)
 
-        // 6. Open Waze Quick Report Sheet while driving and drop a Bump alert
-        let reportButton = app.buttons["quickReportButton"]
-        XCTAssertTrue(reportButton.waitForExistence(timeout: 4.0), "Quick report '+' button must exist while driving")
-        reportButton.tap()
-        let reportBump = app.buttons["reportBumpButton"]
-        XCTAssertTrue(reportBump.waitForExistence(timeout: 4.0), "Quick report sheet must present bump button")
-        sleep(1)
-        captureScreenshot(named: "06_quick_report_sheet", outputDir: screenshotOutputDir)
-        reportBump.tap()
-        sleep(2)
-
-        // 7. Toggle 2D Overview Mode (allow extra time for tiles + full route framing)
-        let toggle2D3D = app.buttons["toggle2D3DButton"]
-        if toggle2D3D.waitForExistence(timeout: 3.0) {
-            toggle2D3D.tap()
-            sleep(3)
-            captureScreenshot(named: "07_nav_2d_overview", outputDir: screenshotOutputDir)
-        }
-
-        // 8. Stop Navigation & inspect Settings (GPS & IMU diagnostics + Background + Voice)
+        // Stop Navigation back to idle
         let stopButton = app.buttons["stopNavButton"]
         XCTAssertTrue(stopButton.waitForExistence(timeout: 3.0), "Stop navigation button must exist")
         stopButton.tap()
-        XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0), "Must return to idle map with 'whereToButton'")
+        XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0), "Must return to idle map")
 
-        let settingsButton = app.buttons["settingsButton"]
-        XCTAssertTrue(settingsButton.waitForExistence(timeout: 4.0), "Settings button must exist")
-        settingsButton.tap()
+        // 6. Itinéraires Tab (Predefined & Offline-Enriched Route)
+        let routesTab = app.tabBars.buttons["Itinéraires"]
+        XCTAssertTrue(routesTab.waitForExistence(timeout: 4.0), "'Itinéraires' tab must exist")
+        routesTab.tap()
         sleep(1)
-        captureScreenshot(named: "08_settings_gps_voice", outputDir: screenshotOutputDir)
+        captureScreenshot(named: "06_saved_routes_tab", outputDir: screenshotOutputDir)
+
+        // 7. Chrono Tab (Timed Course Segments)
+        let chronoTab = app.tabBars.buttons["Chrono"]
+        XCTAssertTrue(chronoTab.waitForExistence(timeout: 4.0), "'Chrono' tab must exist")
+        chronoTab.tap()
+        sleep(1)
+        captureScreenshot(named: "07_chrono_segments_tab", outputDir: screenshotOutputDir)
+
+        // 8. Simulate Timed Segment -> Live Auto-Start Chrono Strip on 3D Map
+        let simSegBtn = app.buttons["simulateSegmentButton_Col de Turini — Chrono Démo"]
+        if simSegBtn.waitForExistence(timeout: 4.0) {
+            simSegBtn.tap()
+            dismissSystemAlertsIfPresent()
+            sleep(5)
+            captureScreenshot(named: "08_chrono_live_running", outputDir: screenshotOutputDir)
+            if stopButton.waitForExistence(timeout: 3.0) {
+                stopButton.tap()
+            }
+        } else {
+            app.tabBars.buttons["Navigation"].tap()
+        }
+
+        // 9. Settings -> HUD Customizer Sheet
+        let settingsButton = app.buttons["settingsButton"]
+        XCTAssertTrue(settingsButton.waitForExistence(timeout: 5.0), "Settings button must exist")
+        settingsButton.tap()
+        let openHUD = app.buttons["openHUDCustomizerButton"]
+        XCTAssertTrue(openHUD.waitForExistence(timeout: 4.0), "'openHUDCustomizerButton' must exist")
+        openHUD.tap()
+        XCTAssertTrue(app.buttons["hudPresetRallyProButton"].waitForExistence(timeout: 4.0), "HUD customizer sheet must appear")
+        sleep(1)
+        captureScreenshot(named: "09_hud_customizer", outputDir: screenshotOutputDir)
 
         let closeBtn = app.buttons["Fermer"]
-        if closeBtn.exists {
-            closeBtn.tap()
-        }
+        if closeBtn.exists { closeBtn.tap() }
     }
 
     // MARK: - Helpers

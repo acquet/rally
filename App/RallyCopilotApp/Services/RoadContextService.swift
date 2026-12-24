@@ -63,6 +63,62 @@ public struct NearbyRoadContext: Sendable {
     }
 }
 
+public struct LiveWeatherBadgeData: Codable, Equatable, Sendable {
+    public let temperatureC: Double
+    public let humidityPercent: Int
+    public let currentRainMM: Double
+    public let recentRain6hMM: Double
+    public let weatherCode: Int
+    public let observedAt: Date
+
+    public init(
+        temperatureC: Double,
+        humidityPercent: Int,
+        currentRainMM: Double,
+        recentRain6hMM: Double,
+        weatherCode: Int,
+        observedAt: Date = Date()
+    ) {
+        self.temperatureC = temperatureC
+        self.humidityPercent = humidityPercent
+        self.currentRainMM = currentRainMM
+        self.recentRain6hMM = recentRain6hMM
+        self.weatherCode = weatherCode
+        self.observedAt = observedAt
+    }
+
+    public var isRainingNow: Bool {
+        currentRainMM >= 0.1 || (51...67).contains(weatherCode) || (80...82).contains(weatherCode) || (95...99).contains(weatherCode)
+    }
+
+    public var hadRecentRain: Bool {
+        isRainingNow || recentRain6hMM >= 0.2
+    }
+
+    public var rainShortLabel: String? {
+        if isRainingNow {
+            return "Pluie"
+        }
+        if recentRain6hMM >= 0.2 {
+            return String(format: "Pluie %.1fmm", recentRain6hMM)
+        }
+        return nil
+    }
+
+    public var sfSymbolName: String {
+        switch weatherCode {
+        case 0: return "sun.max.fill"
+        case 1, 2: return "cloud.sun.fill"
+        case 3: return "cloud.fill"
+        case 45, 48: return "cloud.fog.fill"
+        case 51...67, 80...82: return "cloud.rain.fill"
+        case 71...77, 85, 86: return "cloud.snow.fill"
+        case 95...99: return "cloud.bolt.rain.fill"
+        default: return hadRecentRain ? "cloud.drizzle.fill" : "cloud.sun.fill"
+        }
+    }
+}
+
 // MARK: - Swift 6 Road Context Service (Zero API Keys: OSM Overpass + Apple MapKit ETA)
 
 /// Fetches French road speed limits, fixed speed cameras (`highway=speed_camera`), and live
@@ -75,7 +131,12 @@ public actor RoadContextService {
         let context: NearbyRoadContext
         let fetchedAt: Date
     }
+    private struct CachedWeatherEntry {
+        let weather: LiveWeatherBadgeData
+        let fetchedAt: Date
+    }
     private var nearbyCache: [String: CachedNearbyEntry] = [:]
+    private var weatherCache: [String: CachedWeatherEntry] = [:]
 
     public init() {
         let config = URLSessionConfiguration.default
@@ -263,6 +324,53 @@ public actor RoadContextService {
         return ctx
     }
 
+    /// Fetches hyperlocal live weather (temp, humidity, current/6h rain) from Open-Meteo, cached 15 min per ~5 km cell.
+    public func fetchLiveWeather(at coord: GeoCoordinate) async -> LiveWeatherBadgeData? {
+        let cellLat = Int((coord.latitude * 22.0).rounded())
+        let cellLon = Int((coord.longitude * 22.0).rounded())
+        let key = "w_\(cellLat)_\(cellLon)"
+
+        if let entry = weatherCache[key], Date().timeIntervalSince(entry.fetchedAt) < 900.0 {
+            return entry.weather
+        }
+
+        var comps = URLComponents(string: "https://api.open-meteo.com/v1/forecast")
+        comps?.queryItems = [
+            URLQueryItem(name: "latitude", value: String(format: "%.4f", coord.latitude)),
+            URLQueryItem(name: "longitude", value: String(format: "%.4f", coord.longitude)),
+            URLQueryItem(name: "current", value: "temperature_2m,relative_humidity_2m,rain,weather_code"),
+            URLQueryItem(name: "hourly", value: "rain"),
+            URLQueryItem(name: "past_hours", value: "6"),
+            URLQueryItem(name: "forecast_hours", value: "1"),
+        ]
+        guard let url = comps?.url else { return nil }
+
+        var req = URLRequest(url: url)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("RallyCopilot-iOS/0.9", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(OpenMeteoWeatherResponse.self, from: data)
+            let pastRain = decoded.hourly?.rain.compactMap { $0 }.reduce(0.0, +) ?? 0.0
+            let badge = LiveWeatherBadgeData(
+                temperatureC: decoded.current.temperature_2m,
+                humidityPercent: Int(decoded.current.relative_humidity_2m.rounded()),
+                currentRainMM: decoded.current.rain,
+                recentRain6hMM: pastRain,
+                weatherCode: decoded.current.weather_code,
+                observedAt: Date()
+            )
+            weatherCache[key] = CachedWeatherEntry(weather: badge, fetchedAt: Date())
+            return badge
+        } catch {
+            return nil
+        }
+    }
+
     /// Queries Apple MapKit's live traffic ETA and compares it against the baseline route duration.
     public func fetchLiveTrafficStatus(
         from start: GeoCoordinate,
@@ -321,6 +429,20 @@ public actor RoadContextService {
 
     private struct OverpassResponse: Decodable {
         let elements: [OverpassElement]
+    }
+
+    private struct OpenMeteoWeatherResponse: Decodable {
+        struct Current: Decodable {
+            let temperature_2m: Double
+            let relative_humidity_2m: Double
+            let rain: Double
+            let weather_code: Int
+        }
+        struct Hourly: Decodable {
+            let rain: [Double?]
+        }
+        let current: Current
+        let hourly: Hourly?
     }
 
     private struct OverpassGeomPoint: Decodable {

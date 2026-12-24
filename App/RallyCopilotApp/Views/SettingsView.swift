@@ -76,8 +76,32 @@ struct SettingsView: View {
                 }
 
                 Section("Arrière-plan & Carte") {
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            appState.showHUDCustomizerSheet = true
+                        }
+                    } label: {
+                        HStack {
+                            Label("Personnaliser l'HUD & Carte", systemImage: "paintbrush.pointed.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(appState.hudConfig.accentTheme.color)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("openHUDCustomizerButton")
+
+                    Picker("Densité des calls", selection: $appState.hudConfig.callDensity) {
+                        ForEach(CallDensityPreset.allCases) { preset in
+                            Text(preset.label).tag(preset)
+                        }
+                    }
+
                     Toggle("Afficher le trafic en direct", isOn: $appState.showTraffic)
-                        .tint(.cyan)
+                        .tint(appState.hudConfig.accentTheme.color)
 
                     HStack {
                         Text("Navigation écran éteint")

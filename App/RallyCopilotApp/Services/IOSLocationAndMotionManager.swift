@@ -68,6 +68,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     private var hasLockedDrivingCourse = false
     private var trackingStartedAt: Date?
     private var lastValidGPSTimestamp: Date?
+    private var lastCourseRef: (coord: GeoCoordinate, timestamp: Date)?
     private var isRunning = false
     private var isPassiveTracking = false
     private var isBackgroundKeepAliveActive = false
@@ -85,6 +86,8 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     public private(set) var gpsFixRateHz: Double = 0.0
     public private(set) var latestLatencySeconds: Double = 0.0
     public private(set) var rejectedOutlierCount: Int = 0
+    public private(set) var latestLateralG: Double = 0.0
+    public private(set) var latestLongitudinalG: Double = 0.0
     public private(set) var calibrationStatus: CalibrationStatus = CalibrationStatus(
         state: .uncalibrated,
         qualityScore: 0.0,
@@ -267,6 +270,16 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         let ekfYawRate: Double = (calState == .calibrated || calState == .gravityOnly) ? vGyro.z : 0.0
         ekf.predict(vehicleAccelMPS2: ekfAccel, vehicleYawRateRadS: ekfYawRate, timestamp: sample.timestamp)
 
+        // Smooth calibrated vehicle-frame G-forces for HUD G-meter (X = forward, Y = left)
+        let g = 9.80665
+        if calState == .calibrated {
+            latestLongitudinalG = latestLongitudinalG * 0.78 + (vAccel.x / g) * 0.22
+            latestLateralG = latestLateralG * 0.78 + (vAccel.y / g) * 0.22
+        } else {
+            latestLongitudinalG *= 0.85
+            latestLateralG *= 0.85
+        }
+
         onHighRateCalibratedIMU?(vAccel, sample.timestamp)
 
         // Publish smooth 20 Hz latency-compensated pose updates for crisp 3D map animation
@@ -353,7 +366,8 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         // Non-fatal; CoreLocation retries automatically as satellites acquire lock.
     }
 
-    private func handleGPSFix(_ fix: GPSFix) {
+    private func handleGPSFix(_ incomingFix: GPSFix) {
+        var fix = incomingFix
         // Cold-start guard: during first 3 s before lock, reject coarse cell-tower fixes (> 50 m)
         if !ekf.isInitialized,
            fix.horizontalAccuracyMeters > 50.0,
@@ -366,6 +380,30 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         if ekf.isInitialized && fix.horizontalAccuracyMeters > 45.0 {
             rejectedOutlierCount += 1
             return
+        }
+
+        // Synthesize course from displacement when CoreLocation leaves course invalid (-1) at low-speed starts
+        if fix.courseDegrees < 0, fix.horizontalAccuracyMeters <= 15.0 {
+            if let ref = lastCourseRef {
+                let dt = fix.timestamp.timeIntervalSince(ref.timestamp)
+                if dt >= 0.3 && dt <= 4.0 {
+                    let proj = LocalENUProjection(origin: ref.coord)
+                    let enu = proj.toENU(fix.coordinate)
+                    let dist = hypot(enu.east, enu.north)
+                    if dist >= 4.0 && dist <= 45.0 {
+                        let synthesized = GeoMath.compassHeadingDegrees(eastDelta: enu.east, northDelta: enu.north)
+                        fix.courseDegrees = synthesized
+                        fix.courseAccuracyDegrees = 18.0
+                        lastCourseRef = (fix.coordinate, fix.timestamp)
+                    }
+                } else if dt > 4.0 {
+                    lastCourseRef = (fix.coordinate, fix.timestamp)
+                }
+            } else {
+                lastCourseRef = (fix.coordinate, fix.timestamp)
+            }
+        } else if fix.horizontalAccuracyMeters <= 15.0 {
+            lastCourseRef = (fix.coordinate, fix.timestamp)
         }
 
         let now = Date()

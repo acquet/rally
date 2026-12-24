@@ -22,6 +22,35 @@ struct WazeNavigationView: View {
     @State private var mapCameraHeading: Double = 0.0
     @State private var recenterNonce: Int = 0
     @State private var hasPerformedInitialCenter: Bool = false
+    @State private var smoothedCarCoordinate: GeoCoordinate?
+    @State private var smoothedHeadingDegrees: Double = 0.0
+    @State private var lastAppliedCamCoord: GeoCoordinate?
+    @State private var lastAppliedCamHeading: Double = -999.0
+    @State private var showSaveSegmentAlert: Bool = false
+    @State private var newSegmentName: String = ""
+    @State private var savedRouteToast: Bool = false
+
+    private var accentColor: Color { appState.hudConfig.accentTheme.color }
+    private var cardBgColor: Color {
+        appState.hudConfig.isPureOLEDMode ? .black : .black.opacity(appState.hudConfig.cardOpacity.value)
+    }
+    private var cardStrokeWidth: CGFloat { appState.hudConfig.isPureOLEDMode ? 1.4 : 1.0 }
+
+    private var resolvedMapStyle: MapStyle {
+        let traffic = appState.showTraffic
+        switch appState.hudConfig.mapTemplate {
+        case .standard3D:
+            return .standard(elevation: .realistic, emphasis: .muted, pointsOfInterest: .excludingAll, showsTraffic: traffic)
+        case .standardFlat:
+            return .standard(elevation: .flat, emphasis: .automatic, pointsOfInterest: .including([.gasStation, .parking]), showsTraffic: traffic)
+        case .standardDetailed:
+            return .standard(elevation: .realistic, emphasis: .automatic, pointsOfInterest: .all, showsTraffic: traffic)
+        case .hybridSatellite:
+            return .hybrid(elevation: .realistic, pointsOfInterest: .excludingAll, showsTraffic: traffic)
+        case .imageryPure:
+            return .imagery(elevation: .realistic)
+        }
+    }
 
     private var activeCarCoordinate: GeoCoordinate? {
         appState.displayCoordinate ?? appState.currentCoordinate
@@ -83,9 +112,8 @@ struct WazeNavigationView: View {
         .onAppear {
             if !hasPerformedInitialCenter, activeCarCoordinate != nil {
                 hasPerformedInitialCenter = true
-                lockCameraToVehicle()
+                lockCameraToVehicle(forceImmediate: true)
             } else if !hasPerformedInitialCenter {
-                // Default fallback camera framed on southern France instead of world view
                 let france = CLLocationCoordinate2D(latitude: 43.9775, longitude: 7.3917)
                 cameraPosition = .region(MKCoordinateRegion(
                     center: france,
@@ -94,20 +122,18 @@ struct WazeNavigationView: View {
                 ))
             }
         }
+        .task(id: isHeadingUpLocked) {
+            guard isHeadingUpLocked else { return }
+            while !Task.isCancelled && isHeadingUpLocked {
+                tickSmoothedCamera()
+                try? await Task.sleep(nanoseconds: 33_333_333) // ~30 fps critically-damped smoother
+            }
+        }
         .onChange(of: appState.displayCoordinate) { _, newCoord in
             guard newCoord != nil else { return }
             if !hasPerformedInitialCenter && appState.navigationPhase == .idle {
                 hasPerformedInitialCenter = true
-                lockCameraToVehicle()
-                return
-            }
-            if isHeadingUpLocked {
-                lockCameraToVehicle()
-            }
-        }
-        .onChange(of: appState.currentHeadingDegrees) { _, _ in
-            if isHeadingUpLocked {
-                lockCameraToVehicle()
+                lockCameraToVehicle(forceImmediate: true)
             }
         }
         .onChange(of: appState.navigationPhase) { _, phase in
@@ -116,7 +142,7 @@ struct WazeNavigationView: View {
                 recenterNonce &+= 1
                 isFollowingUser = true
                 is3DMode = true
-                lockCameraToVehicle()
+                lockCameraToVehicle(forceImmediate: true)
             case .pickingOnMap:
                 isFollowingUser = false
                 if mapCenterCoordinate == nil {
@@ -129,7 +155,7 @@ struct WazeNavigationView: View {
                 recenterNonce &+= 1
                 isFollowingUser = true
                 is3DMode = true
-                lockCameraToVehicle()
+                lockCameraToVehicle(forceImmediate: true)
             }
         }
         .onChange(of: appState.selectedCandidateId) { _, _ in
@@ -141,6 +167,18 @@ struct WazeNavigationView: View {
             if appState.navigationPhase == .previewingRoute {
                 fitRoutePreview(animated: false)
             }
+        }
+        .alert("Nommer le segment chrono", isPresented: $showSaveSegmentAlert) {
+            TextField("Ex: Montée Turini Sud", text: $newSegmentName)
+            Button("Enregistrer") {
+                let finalName = newSegmentName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "Nouveau segment"
+                    : newSegmentName.trimmingCharacters(in: .whitespacesAndNewlines)
+                _ = appState.finishRecordingSegment(name: finalName)
+                newSegmentName = ""
+                appState.selectedTab = .chrono
+            }
+            Button("Annuler", role: .cancel) {}
         }
     }
 
@@ -159,18 +197,20 @@ struct WazeNavigationView: View {
                     CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
                 })
                 .stroke(
-                    .cyan.opacity(0.75),
+                    accentColor.opacity(0.75),
                     style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
                 )
 
-                ForEach(pkg.paceNotes) { note in
-                    let segCoords = cornerCoordinates(for: note, in: pkg.samples)
-                    if segCoords.count >= 2 {
-                        MapPolyline(coordinates: segCoords)
-                            .stroke(
-                                RallyTheme.color(for: note.severity),
-                                style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round)
-                            )
+                if appState.hudConfig.showCornerSeverityColors {
+                    ForEach(pkg.paceNotes) { note in
+                        let segCoords = cornerCoordinates(for: note, in: pkg.samples)
+                        if segCoords.count >= 2 {
+                            MapPolyline(coordinates: segCoords)
+                                .stroke(
+                                    RallyTheme.color(for: note.severity),
+                                    style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round)
+                                )
+                        }
                     }
                 }
 
@@ -248,29 +288,53 @@ struct WazeNavigationView: View {
                 }
             }
 
+            // Armed Segment Start / Split / Finish Gate Markers
+            if let armedId = appState.armedSegmentId,
+               let bundle = appState.savedSegments.first(where: { $0.id == armedId }) {
+                MapPolyline(coordinates: [
+                    CLLocationCoordinate2D(latitude: bundle.segment.startGate.p1.latitude, longitude: bundle.segment.startGate.p1.longitude),
+                    CLLocationCoordinate2D(latitude: bundle.segment.startGate.p2.latitude, longitude: bundle.segment.startGate.p2.longitude),
+                ])
+                .stroke(.green, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+
+                ForEach(bundle.segment.splitGates) { split in
+                    MapPolyline(coordinates: [
+                        CLLocationCoordinate2D(latitude: split.p1.latitude, longitude: split.p1.longitude),
+                        CLLocationCoordinate2D(latitude: split.p2.latitude, longitude: split.p2.longitude),
+                    ])
+                    .stroke(.yellow, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                }
+
+                MapPolyline(coordinates: [
+                    CLLocationCoordinate2D(latitude: bundle.segment.finishGate.p1.latitude, longitude: bundle.segment.finishGate.p1.longitude),
+                    CLLocationCoordinate2D(latitude: bundle.segment.finishGate.p2.latitude, longitude: bundle.segment.finishGate.p2.longitude),
+                ])
+                .stroke(.red, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+            }
+
             // Directional Waze-style Vehicle Chevron
             if let car = activeCarCoordinate {
                 Annotation("", coordinate: CLLocationCoordinate2D(latitude: car.latitude, longitude: car.longitude)) {
                     ZStack {
                         Circle()
-                            .fill(Color.cyan.opacity(0.22))
+                            .fill(accentColor.opacity(0.22))
                             .frame(width: 48, height: 48)
                         Circle()
                             .fill(Color(red: 0.04, green: 0.14, blue: 0.24).opacity(0.95))
                             .frame(width: 36, height: 36)
                         Circle()
-                            .stroke(.cyan, lineWidth: 2.5)
+                            .stroke(accentColor, lineWidth: 2.5)
                             .frame(width: 36, height: 36)
                         Image(systemName: "location.north.fill")
                             .font(.system(size: 18, weight: .black))
                             .foregroundStyle(.white)
                             .rotationEffect(.degrees(arrowRotationDegrees))
                     }
-                    .shadow(color: .cyan.opacity(0.55), radius: 6)
+                    .shadow(color: accentColor.opacity(0.55), radius: 6)
                 }
             }
         }
-        .mapStyle(.standard(elevation: .realistic, emphasis: .muted, pointsOfInterest: .excludingAll, showsTraffic: appState.showTraffic))
+        .mapStyle(resolvedMapStyle)
         .onMapCameraChange(frequency: .continuous) { context in
             let c = context.region.center
             mapCenterCoordinate = GeoCoordinate(latitude: c.latitude, longitude: c.longitude)
@@ -307,16 +371,52 @@ struct WazeNavigationView: View {
     // MARK: - Camera Framing Helpers
 
     /// Waze-style 3D heading-up magnet lock for BOTH Idle free-driving and Active navigation.
-    /// Uses a tiny alternating epsilon keyed by `recenterNonce` so SwiftUI's `MapCameraPosition`
-    /// Equatable check never drops a forced recenter tap when the car is stationary.
-    private func lockCameraToVehicle() {
+    /// Uses a 30 fps critically-damped smoother when moving, and immediate snap when forced.
+    private func lockCameraToVehicle(forceImmediate: Bool = false) {
         guard let car = activeCarCoordinate else { return }
+        if forceImmediate {
+            smoothedCarCoordinate = car
+            smoothedHeadingDegrees = appState.currentHeadingDegrees
+        }
+        let targetCoord = smoothedCarCoordinate ?? car
+        let targetHeading = forceImmediate ? appState.currentHeadingDegrees : smoothedHeadingDegrees
+        applyCamera(at: targetCoord, heading: targetHeading, forced: forceImmediate)
+    }
+
+    private func tickSmoothedCamera() {
+        guard let car = activeCarCoordinate else { return }
+        if let prevCoord = smoothedCarCoordinate {
+            let alpha = appState.isSimulatedDrive ? 0.34 : 0.28
+            let nextCoord = GeoCoordinate(
+                latitude: prevCoord.latitude + (car.latitude - prevCoord.latitude) * alpha,
+                longitude: prevCoord.longitude + (car.longitude - prevCoord.longitude) * alpha,
+                altitude: car.altitude
+            )
+            let nextHeading = Self.shortestAngleLerp(smoothedHeadingDegrees, appState.currentHeadingDegrees, alpha: alpha)
+            smoothedCarCoordinate = nextCoord
+            smoothedHeadingDegrees = nextHeading
+
+            // Skip redundant MapKit updates on tiny sub-pixel deltas
+            if let lastC = lastAppliedCamCoord {
+                let dMeters = GeoMath.haversineDistance(from: lastC, to: nextCoord)
+                let dDeg = Self.absAngleDiff(lastAppliedCamHeading, nextHeading)
+                if dMeters <= 0.15 && dDeg <= 0.25 {
+                    return
+                }
+            }
+            applyCamera(at: nextCoord, heading: nextHeading, forced: false)
+        } else {
+            lockCameraToVehicle(forceImmediate: true)
+        }
+    }
+
+    private func applyCamera(at car: GeoCoordinate, heading: Double, forced: Bool) {
         let speedKmh = appState.currentSpeedMPS * 3.6
         let isNav = (appState.navigationPhase == .navigating)
         let lookaheadMeters = isNav
             ? min(90.0, max(28.0, 28.0 + speedKmh * 0.55))
             : min(65.0, max(20.0, 20.0 + speedKmh * 0.45))
-        let headingRad = appState.currentHeadingDegrees * .pi / 180.0
+        let headingRad = heading * .pi / 180.0
         let proj = LocalENUProjection(origin: car)
         let lookaheadGeo = proj.toGeodetic(ENUCoordinate(
             east: sin(headingRad) * lookaheadMeters,
@@ -324,15 +424,34 @@ struct WazeNavigationView: View {
             up: 0.0
         ))
         let baseDistance = min(560.0, max(260.0, 260.0 + speedKmh * 2.8))
-        let epsilon = (recenterNonce % 2 == 0) ? 0.0 : 0.05
+        let epsilon = forced ? ((recenterNonce % 2 == 0) ? 0.0 : 0.05) : 0.0
         let pitch: Double = isNav ? 56.0 : 48.0
+
+        lastAppliedCamCoord = car
+        lastAppliedCamHeading = heading
 
         cameraPosition = .camera(MapCamera(
             centerCoordinate: CLLocationCoordinate2D(latitude: lookaheadGeo.latitude, longitude: lookaheadGeo.longitude),
             distance: baseDistance + epsilon,
-            heading: appState.currentHeadingDegrees,
+            heading: heading,
             pitch: pitch
         ))
+    }
+
+    private static func shortestAngleLerp(_ a: Double, _ b: Double, alpha: Double) -> Double {
+        var delta = (b - a).truncatingRemainder(dividingBy: 360.0)
+        if delta > 180.0 { delta -= 360.0 }
+        if delta < -180.0 { delta += 360.0 }
+        var out = (a + delta * alpha).truncatingRemainder(dividingBy: 360.0)
+        if out < 0.0 { out += 360.0 }
+        return out
+    }
+
+    private static func absAngleDiff(_ a: Double, _ b: Double) -> Double {
+        var delta = (b - a).truncatingRemainder(dividingBy: 360.0)
+        if delta > 180.0 { delta -= 360.0 }
+        if delta < -180.0 { delta += 360.0 }
+        return abs(delta)
     }
 
     private func fitRoutePreview(animated: Bool) {
@@ -406,22 +525,31 @@ struct WazeNavigationView: View {
     // MARK: - Phase 1: Idle Waze Map Overlays
 
     private var idleTopStrip: some View {
-        HStack(spacing: 8) {
-            gpsStatusBadge
-            Spacer()
-            trafficToggleCircleButton(identifier: "trafficToggleButton")
-            muteCircleButton(identifier: "audioToggleButton")
-            settingsCircleButton
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                gpsStatusBadge
+                Spacer()
+                mapTemplateCircleButton(identifier: "mapTemplateButton")
+                trafficToggleCircleButton(identifier: "trafficToggleButton")
+                muteCircleButton(identifier: "audioToggleButton")
+                settingsCircleButton
+            }
+            weatherAndCompassSubRow
+            if appState.isRecordingNewSegment {
+                recordingSegmentPill
+            } else if appState.hudConfig.showChronoStrip {
+                chronoLiveStripIfNeeded
+            }
         }
     }
 
     private var idleBottomSection: some View {
         VStack(spacing: 10) {
-            // Speed Cluster (Speedometer + French Speed Sign) & Floating Right Actions above bottom search card
+            // Speed Cluster (Speedometer + French Speed Sign + optional G-meter) & Floating Right Actions
             HStack(alignment: .bottom) {
                 speedClusterView
                 Spacer()
-                VStack(spacing: 8) {
+                VStack(alignment: .trailing, spacing: 8) {
                     if !isFollowingUser {
                         recenterCapsuleButton
                     }
@@ -706,13 +834,35 @@ struct WazeNavigationView: View {
                             .lineLimit(1)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(.cyan.opacity(0.16), in: Capsule())
-                            .overlay(Capsule().stroke(.cyan.opacity(0.55), lineWidth: 1))
-                            .foregroundStyle(.cyan)
+                            .background(accentColor.opacity(0.16), in: Capsule())
+                            .overlay(Capsule().stroke(accentColor.opacity(0.55), lineWidth: 1))
+                            .foregroundStyle(accentColor)
                     }
                     .buttonStyle(.plain)
                     .disabled(appState.activePackage == nil)
                     .accessibilityIdentifier("roadbookButton")
+
+                    Button {
+                        if appState.saveCurrentPreviewRoute() != nil {
+                            savedRouteToast = true
+                            Task {
+                                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                                savedRouteToast = false
+                            }
+                        }
+                    } label: {
+                        Label(savedRouteToast ? "Enregistré" : "Enregistrer", systemImage: savedRouteToast ? "checkmark.circle.fill" : "bookmark.fill")
+                            .font(.caption2.bold())
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background((savedRouteToast ? Color.green : Color.purple).opacity(0.18), in: Capsule())
+                            .overlay(Capsule().stroke((savedRouteToast ? Color.green : Color.purple).opacity(0.55), lineWidth: 1))
+                            .foregroundStyle(savedRouteToast ? .green : .purple)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appState.activePackage == nil)
+                    .accessibilityIdentifier("saveRouteFromPreviewButton")
 
                     Spacer()
                 }
@@ -795,7 +945,7 @@ struct WazeNavigationView: View {
     // MARK: - Phase 4: Active 3D Navigation & Co-Driver Calls
 
     private var navigatingTopGuidanceStack: some View {
-        VStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             // Mini top strip: Mode/GPS pill + Traffic status + Controls
             HStack(spacing: 6) {
                 if appState.isSimulatedDrive {
@@ -811,7 +961,7 @@ struct WazeNavigationView: View {
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 6)
-                        .background(.black.opacity(0.84), in: Capsule())
+                        .background(cardBgColor, in: Capsule())
                         .overlay(Capsule().stroke(.yellow.opacity(0.5), lineWidth: 1))
                     }
                 } else {
@@ -820,12 +970,24 @@ struct WazeNavigationView: View {
 
                 if appState.trafficStatus != .unknown {
                     trafficStatusPill
+                        .fixedSize()
                 }
 
                 Spacer(minLength: 2)
+                mapTemplateCircleButton(identifier: "navMapTemplateButton")
                 trafficToggleCircleButton(identifier: "navTrafficToggleButton")
                 muteCircleButton(identifier: "navAudioToggleButton")
                 settingsCircleButton
+            }
+
+            // Dedicated slim Weather + Compass micro-row (never crowds the 390 pt top bar)
+            weatherAndCompassSubRow
+
+            // Recording segment or live Chrono strip
+            if appState.isRecordingNewSegment {
+                recordingSegmentPill
+            } else if appState.hudConfig.showChronoStrip {
+                chronoLiveStripIfNeeded
             }
 
             // Primary Rally Next-Call Card
@@ -834,7 +996,7 @@ struct WazeNavigationView: View {
             } else {
                 HStack(spacing: 10) {
                     Image(systemName: "waveform.path.ecg")
-                        .foregroundStyle(.cyan)
+                        .foregroundStyle(accentColor)
                     Text("Route droite — écoute du copilote")
                         .font(.subheadline.bold())
                         .foregroundStyle(.white)
@@ -842,22 +1004,24 @@ struct WazeNavigationView: View {
                     Spacer()
                 }
                 .padding(12)
-                .background(.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.2), lineWidth: 1))
+                .background(cardBgColor, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.2), lineWidth: cardStrokeWidth))
             }
 
-            // Fixed Radar / Speed Camera Alert Banner (takes slot above ENSUITE when approaching)
-            if let radar = appState.upcomingSpeedCamera {
+            // Fixed Radar / Speed Camera Alert Banner
+            if appState.hudConfig.showRadarAlerts, let radar = appState.upcomingSpeedCamera {
                 upcomingRadarBanner(camera: radar.camera, distanceMeters: radar.distanceMeters)
             }
 
             // Turn-by-turn GPS instruction strip
-            if let navStep = appState.upcomingNavigationStep {
+            if appState.hudConfig.showTurnByTurnStrip, let navStep = appState.upcomingNavigationStep {
                 turnByTurnGPSStrip(navStep)
             }
 
-            // Next corner preview ("ENSUITE") — hidden temporarily while radar alert is shown to keep 3D road clear
-            if appState.upcomingSpeedCamera == nil, let nextNote = appState.nextPaceNotePreview {
+            // Next corner preview ("ENSUITE")
+            if appState.hudConfig.showEnsuiteStrip,
+               !(appState.hudConfig.showRadarAlerts && appState.upcomingSpeedCamera != nil),
+               let nextNote = appState.nextPaceNotePreview {
                 ensuiteNextCornerStrip(nextNote)
             }
         }
@@ -867,7 +1031,7 @@ struct WazeNavigationView: View {
         HStack(alignment: .bottom) {
             speedClusterView
             Spacer()
-            VStack(spacing: 8) {
+            VStack(alignment: .trailing, spacing: 8) {
                 if shouldShowRecenterButton {
                     recenterCapsuleButton
                 }
@@ -877,7 +1041,7 @@ struct WazeNavigationView: View {
                     if is3DMode {
                         recenterNonce &+= 1
                         isFollowingUser = true
-                        lockCameraToVehicle()
+                        lockCameraToVehicle(forceImmediate: true)
                     } else {
                         update2DOverviewCamera()
                     }
@@ -886,8 +1050,8 @@ struct WazeNavigationView: View {
                         .font(.caption.bold())
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .background(.black.opacity(0.88), in: Circle())
-                        .overlay(Circle().stroke(.cyan.opacity(0.55), lineWidth: 1.4))
+                        .background(cardBgColor, in: Circle())
+                        .overlay(Circle().stroke(accentColor.opacity(0.55), lineWidth: 1.4))
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("toggle2D3DButton")
@@ -899,23 +1063,27 @@ struct WazeNavigationView: View {
     private var navigatingBottomTripBar: some View {
         VStack(spacing: 8) {
             // Compact Speed Telemetry Strip (Moy / Max / Alt / Pente — hides Alt/Pente if route lacks DEM)
-            HStack(spacing: 12) {
-                telemetryStat(icon: "speedometer", label: "Moy", value: "\(appState.tripAverageSpeedKmh) km/h", tint: .cyan)
-                telemetryStat(icon: "flame.fill", label: "Max", value: "\(appState.tripMaxSpeedKmh) km/h", tint: .orange)
-                if let alt = appState.currentAltitudeMeters, alt != 0 {
-                    telemetryStat(icon: "mountain.2.fill", label: "Alt", value: "\(alt) m", tint: .white)
+            if appState.hudConfig.showTelemetryStrip {
+                HStack(spacing: 12) {
+                    telemetryStat(icon: "speedometer", label: "Moy", value: "\(appState.tripAverageSpeedKmh) km/h", tint: accentColor)
+                    telemetryStat(icon: "flame.fill", label: "Max", value: "\(appState.tripMaxSpeedKmh) km/h", tint: .orange)
+                    if let alt = appState.currentAltitudeMeters, alt != 0 {
+                        telemetryStat(icon: "mountain.2.fill", label: "Alt", value: "\(alt) m", tint: .white)
+                    }
+                    if appState.hasElevationData, let slope = appState.currentSlopePercent {
+                        let sign = slope > 0 ? "+" : ""
+                        telemetryStat(icon: "arrow.up.right", label: "Pente", value: "\(sign)\(slope)%", tint: abs(slope) >= 7 ? .yellow : .secondary)
+                    }
+                    Spacer(minLength: 0)
                 }
-                if appState.hasElevationData, let slope = appState.currentSlopePercent {
-                    let sign = slope > 0 ? "+" : ""
-                    telemetryStat(icon: "arrow.up.right", label: "Pente", value: "\(sign)\(slope)%", tint: abs(slope) >= 7 ? .yellow : .secondary)
-                }
-                Spacer(minLength: 0)
+                .padding(.horizontal, 2)
             }
-            .padding(.horizontal, 2)
 
-            ProgressView(value: appState.tripProgressRatio)
-                .tint(.cyan)
-                .scaleEffect(x: 1, y: 0.75, anchor: .center)
+            if appState.hudConfig.showProgressBar {
+                ProgressView(value: appState.tripProgressRatio)
+                    .tint(accentColor)
+                    .scaleEffect(x: 1, y: 0.75, anchor: .center)
+            }
 
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -955,8 +1123,8 @@ struct WazeNavigationView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.black.opacity(0.90), in: RoundedRectangle(cornerRadius: 22))
-        .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.18), lineWidth: 1))
+        .background(cardBgColor, in: RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.18), lineWidth: cardStrokeWidth))
         .shadow(color: .black.opacity(0.6), radius: 10)
     }
 
@@ -965,31 +1133,240 @@ struct WazeNavigationView: View {
     private var speedClusterView: some View {
         let kmh = appState.currentSpeedKmh
         let overLimit = appState.isOverSpeedLimit
+        let sz = appState.hudConfig.speedometerSize
         return HStack(alignment: .bottom, spacing: 8) {
             VStack(spacing: -2) {
                 Text("\(kmh)")
-                    .font(.system(size: 24, weight: .black, design: .rounded))
+                    .font(.system(size: sz.fontSize, weight: .black, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(overLimit ? .red : .white)
                 Text("km/h")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(overLimit ? .red.opacity(0.9) : .secondary)
             }
-            .frame(width: 62, height: 62)
-            .background(.black.opacity(0.90), in: Circle())
+            .frame(width: sz.diameter, height: sz.diameter)
+            .background(cardBgColor, in: Circle())
             .overlay(
                 Circle().stroke(
-                    overLimit ? Color.red : (appState.isNavigating ? Color.cyan : Color.white.opacity(0.28)),
+                    overLimit ? Color.red : (appState.isNavigating ? accentColor : Color.white.opacity(0.28)),
                     lineWidth: overLimit ? 3 : 2
                 )
             )
             .shadow(color: overLimit ? .red.opacity(0.65) : .black.opacity(0.55), radius: overLimit ? 10 : 6)
 
-            if let limit = appState.currentSpeedLimitKmh {
+            if appState.hudConfig.showSpeedLimitSign, let limit = appState.currentSpeedLimitKmh {
                 speedLimitSign(limit: limit, size: 46)
                     .shadow(color: .black.opacity(0.55), radius: 6)
             }
+
+            if appState.hudConfig.showGForceWidget {
+                gForceWidget
+            }
         }
+    }
+
+    private var gForceWidget: some View {
+        let latG = max(-1.5, min(1.5, appState.currentLateralG))
+        let longG = max(-1.5, min(1.5, appState.currentLongitudinalG))
+        let mag = hypot(latG, longG)
+        let dotOffsetX = CGFloat(latG / 1.5) * 18.0
+        let dotOffsetY = CGFloat(-longG / 1.5) * 18.0
+        return ZStack {
+            Circle()
+                .fill(cardBgColor)
+                .frame(width: 56, height: 56)
+            Circle()
+                .stroke(Color.white.opacity(0.22), lineWidth: 1)
+                .frame(width: 56, height: 56)
+            Circle()
+                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                .frame(width: 28, height: 28)
+            Rectangle().fill(Color.white.opacity(0.12)).frame(width: 44, height: 0.7)
+            Rectangle().fill(Color.white.opacity(0.12)).frame(width: 0.7, height: 44)
+            Circle()
+                .fill(mag >= 0.8 ? Color.red : accentColor)
+                .frame(width: 10, height: 10)
+                .offset(x: dotOffsetX, y: dotOffsetY)
+            Text(String(format: "%.1fG", mag))
+                .font(.system(size: 8, weight: .black, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.85))
+                .offset(y: 19)
+        }
+        .accessibilityIdentifier("gForceWidget")
+    }
+
+    @ViewBuilder
+    private var weatherAndCompassSubRow: some View {
+        let showWeather = appState.hudConfig.showWeatherPill && appState.liveWeather != nil
+        let showCompass = appState.hudConfig.showCompassPill
+        if showWeather || showCompass {
+            HStack(spacing: 6) {
+                if showWeather, let w = appState.liveWeather {
+                    HStack(spacing: 5) {
+                        Image(systemName: w.sfSymbolName)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(w.hadRecentRain ? .cyan : .yellow)
+                        Text("\(Int(w.temperatureC.rounded()))°C")
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .monospacedDigit()
+                        Text("• \(w.humidityPercent)%")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        if let rainLabel = w.rainShortLabel {
+                            Text("• \(rainLabel)")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.cyan)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(cardBgColor, in: Capsule())
+                    .overlay(Capsule().stroke(w.hadRecentRain ? Color.cyan.opacity(0.55) : Color.white.opacity(0.18), lineWidth: 1))
+                    .accessibilityIdentifier("weatherTopPill")
+                }
+
+                if showCompass {
+                    HStack(spacing: 4) {
+                        Image(systemName: "safari.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(accentColor)
+                        Text("\(Int(appState.currentHeadingDegrees.rounded()))° \(Self.cardinalLabel(for: appState.currentHeadingDegrees))")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(cardBgColor, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private var recordingSegmentPill: some View {
+        HStack(spacing: 8) {
+            Circle().fill(.red).frame(width: 8, height: 8)
+            Text("REC Segment • \(appState.recordingSegmentPoints.count) pts")
+                .font(.caption.bold().monospacedDigit())
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("Annuler") {
+                appState.cancelRecordingSegment()
+            }
+            .font(.caption2.bold())
+            .foregroundStyle(.secondary)
+            Button("Sauver") {
+                showSaveSegmentAlert = true
+            }
+            .font(.caption.bold())
+            .foregroundStyle(.black)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(.green, in: Capsule())
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(cardBgColor, in: Capsule())
+        .overlay(Capsule().stroke(.red, lineWidth: 1.5))
+    }
+
+    @ViewBuilder
+    private var chronoLiveStripIfNeeded: some View {
+        switch appState.liveSegmentState {
+        case .armedStandingStart:
+            HStack(spacing: 8) {
+                Image(systemName: "stopwatch.fill").foregroundStyle(.yellow)
+                Text("CHRONO PRÊT — \(appState.activeChronoSegmentName ?? "Segment")")
+                    .font(.caption.bold())
+                    .foregroundStyle(.yellow)
+                    .lineLimit(1)
+                Spacer()
+                Button("Quitter") { appState.disarmSegment() }
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(cardBgColor, in: Capsule())
+            .overlay(Capsule().stroke(.yellow.opacity(0.7), lineWidth: 1.2))
+            .accessibilityIdentifier("chronoLiveStrip")
+
+        case .running(let elapsed, let dist, let delta):
+            HStack(spacing: 8) {
+                Circle().fill(.green).frame(width: 7, height: 7)
+                Text(formatChronoTime(elapsed))
+                    .font(.callout.weight(.black).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                if let delta {
+                    let isAhead = delta <= 0.0
+                    Text(String(format: "%+.2fs", delta))
+                        .font(.caption.weight(.black).monospacedDigit())
+                        .foregroundStyle(isAhead ? .green : .red)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text("\(Int(dist.rounded())) m")
+                    .font(.caption2.bold().monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(cardBgColor, in: Capsule())
+            .overlay(Capsule().stroke(.green, lineWidth: 1.6))
+            .accessibilityIdentifier("chronoLiveStrip")
+
+        case .finished(let run):
+            HStack(spacing: 8) {
+                Image(systemName: "flag.checkered").foregroundStyle(.green)
+                Text("ARRIVÉE \(formatChronoTime(run.totalTimeSeconds))")
+                    .font(.caption.weight(.black).monospacedDigit())
+                    .foregroundStyle(.green)
+                    .lineLimit(1)
+                if let last = appState.lastCompletedSegmentRun, last.isNewPB {
+                    Text("PB!")
+                        .font(.system(size: 10, weight: .black))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.green, in: Capsule())
+                }
+                Spacer()
+                Button("OK") { appState.disarmSegment() }
+                    .font(.caption2.bold())
+                    .foregroundStyle(.white)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(cardBgColor, in: Capsule())
+            .overlay(Capsule().stroke(.green, lineWidth: 1.5))
+            .accessibilityIdentifier("chronoLiveStrip")
+
+        case .idle:
+            EmptyView()
+        }
+    }
+
+    private func mapTemplateCircleButton(identifier: String) -> some View {
+        Button {
+            appState.showMapTemplateSheet = true
+        } label: {
+            Image(systemName: "map.fill")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(accentColor)
+                .frame(width: 38, height: 38)
+                .background(cardBgColor, in: Circle())
+                .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 1.2))
+        }
+        .accessibilityIdentifier(identifier)
+        .accessibilityLabel("Template de carte")
     }
 
     private func speedLimitSign(limit: Int, size: CGFloat) -> some View {
@@ -1121,16 +1498,16 @@ struct WazeNavigationView: View {
             recenterNonce &+= 1
             isFollowingUser = true
             is3DMode = true
-            lockCameraToVehicle()
+            lockCameraToVehicle(forceImmediate: true)
         } label: {
             Label("Recentrer", systemImage: "location.north.fill")
                 .font(.caption.bold())
                 .lineLimit(1)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .background(.black.opacity(0.88), in: Capsule())
-                .overlay(Capsule().stroke(.cyan, lineWidth: 1.5))
-                .foregroundStyle(.cyan)
+                .background(cardBgColor, in: Capsule())
+                .overlay(Capsule().stroke(accentColor, lineWidth: 1.5))
+                .foregroundStyle(accentColor)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("recenterButton")
@@ -1270,7 +1647,7 @@ struct WazeNavigationView: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     HStack(spacing: 4) {
-                        if let targetKmh = appState.recommendedCornerSpeedKmh {
+                        if appState.hudConfig.showTargetCornerSpeed, let targetKmh = appState.recommendedCornerSpeedKmh {
                             Text("\(targetKmh) km/h")
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .lineLimit(1)
@@ -1408,6 +1785,19 @@ struct WazeNavigationView: View {
             return String(format: "%.1f km", meters / 1000.0)
         }
         return "\(Int(meters.rounded())) m"
+    }
+
+    private func formatChronoTime(_ seconds: Double) -> String {
+        let mins = Int(seconds) / 60
+        let secs = seconds - Double(mins * 60)
+        return String(format: "%02d:%05.2f", mins, secs)
+    }
+
+    private static func cardinalLabel(for degrees: Double) -> String {
+        let dirs = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"]
+        let norm = (degrees.truncatingRemainder(dividingBy: 360.0) + 360.0).truncatingRemainder(dividingBy: 360.0)
+        let idx = Int(((norm + 22.5) / 45.0).rounded(.down)) % 8
+        return dirs[idx]
     }
 
     private func formatTime(_ date: Date) -> String {

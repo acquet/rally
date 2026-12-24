@@ -253,11 +253,11 @@ public enum SpeedProfileSolver {
         let brakingDist = max(0.0, sApex - brakingStartS)
 
         let level: BrakingLevel
-        if speedDrop >= 9.0 || (peakDecel >= 5.5 && speedDrop >= 5.5) {
+        if (speedDrop >= 11.0 && peakDecel >= 4.5) || (peakDecel >= 6.0 && speedDrop >= 7.0) {
             level = .hardBrake
-        } else if speedDrop >= 4.0 || (peakDecel >= 2.8 && speedDrop >= 2.5) {
+        } else if (speedDrop >= 5.0 && peakDecel >= 2.6) || (peakDecel >= 3.5 && speedDrop >= 3.5) {
             level = .brake
-        } else if speedDrop >= 1.5 || peakDecel >= 1.2 {
+        } else if speedDrop >= 2.0 || peakDecel >= 1.5 {
             level = .lift
         } else {
             level = .none
