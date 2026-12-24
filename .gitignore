@@ -10,4 +10,5 @@ DerivedData/
 *.log
 scripts/*.log
 dist/
+test-results/
 *.ipa

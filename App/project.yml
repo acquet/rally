@@ -9,6 +9,16 @@ packages:
   RallyKit:
     path: ../Packages/RallyKit
 
+schemes:
+  RallyCopilotApp:
+    build:
+      targets:
+        RallyCopilotApp: all
+        RallyCopilotAppUITests: [test]
+    test:
+      targets:
+        - RallyCopilotAppUITests
+
 targets:
   RallyCopilotApp:
     type: application
@@ -67,3 +77,19 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+
+  RallyCopilotAppUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: RallyCopilotAppUITests
+    dependencies:
+      - target: RallyCopilotApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rallycopilot.ios.uitests
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: RallyCopilotApp
+        CODE_SIGN_STYLE: Automatic

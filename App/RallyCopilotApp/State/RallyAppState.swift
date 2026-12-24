@@ -141,6 +141,33 @@ public final class RallyAppState {
         } else if let first = projects.first {
             await selectProject(id: first.id)
         }
+
+        // Deterministic UI Test seeding (adds a sample Custom Call Waypoint on the demo stage
+        // and defaults to Dry-Run simulation so automated Simulator tests can drive the car).
+        if ProcessInfo.processInfo.arguments.contains("-UITestMode") {
+            driveSource = .dryRun
+            dryRunSpeedMultiplier = 2.0
+            if let pkg = activePackage,
+               let midSample = pkg.samples.dropFirst(pkg.samples.count / 6).first,
+               (activeProject?.customWaypoints.isEmpty ?? true) {
+                let sampleWp = CustomCallWaypoint(
+                    title: "Pont glissant (Démo)",
+                    coordinate: GeoCoordinate(latitude: midSample.latitude, longitude: midSample.longitude),
+                    headingConstraint: .anyDirection,
+                    scope: .route(routeId: activeProject?.id ?? UUID()),
+                    snappedRouteDistanceS: midSample.s,
+                    calls: [
+                        CustomCallEntry(
+                            spokenText: "Attention pont glissant sortie droite, ne pas couper",
+                            category: .danger,
+                            priority: .high
+                        ),
+                    ]
+                )
+                await saveCustomWaypoint(sampleWp, alwaysActiveGlobal: false)
+            }
+        }
+
         sensorManager.requestOneShotLocation()
     }
 

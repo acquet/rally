@@ -59,3 +59,90 @@ jobs:
           name: RallyCopilotApp-iOS-IPA
           path: App/dist/RallyCopilotApp.ipa
           retention-days: 30
+
+  ui-simulator-tests:
+    name: iOS Simulator UI & Car-Drive Simulation + Screenshots
+    runs-on: macos-15
+    needs: test-rallykit
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: App
+        run: xcodegen generate
+      - name: Boot iPhone Simulator & seed GPS route location
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          candidates = []
+          for rt, devs in data.items():
+              if "iOS" not in rt:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((rt, d["name"], d["udid"]))
+          candidates.sort(key=lambda x: ("Pro" in x[1], x[0], x[1]), reverse=True)
+          print(candidates[0][2] if candidates else "")
+          ')
+          echo "Selected Simulator UDID: $SIM_UDID"
+          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          # Grant location permission & simulate initial GPS position at Col de Turini
+          xcrun simctl location "$SIM_UDID" set 43.9775,7.3917 || true
+          # Set clean status bar (9:41, full signal/battery) for legible screenshots
+          xcrun simctl status_bar "$SIM_UDID" override --time "9:41" --batteryState charged --batteryLevel 100 --cellularBars 4 || true
+      - name: Run XCUITest (Full App Journey + Simulated Car Drive)
+        working-directory: App
+        run: |
+          mkdir -p /tmp/rally-screenshots
+          rm -rf build/UITestResults.xcresult
+          TEST_RUNNER_RALLY_SCREENSHOT_DIR=/tmp/rally-screenshots \
+          xcodebuild test \
+            -project RallyCopilotApp.xcodeproj \
+            -scheme RallyCopilotApp \
+            -destination "id=${SIM_UDID}" \
+            -resultBundlePath build/UITestResults.xcresult \
+            -only-testing:RallyCopilotAppUITests/RallyCopilotUITests/testFullAppJourneyAndSimulatedCarDrive \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Extract PNG Screenshots for AI Visual Review
+        if: always()
+        working-directory: App
+        run: |
+          mkdir -p ui-screenshots
+          if [ -d /tmp/rally-screenshots ] && [ "$(ls -A /tmp/rally-screenshots 2>/dev/null)" ]; then
+            cp /tmp/rally-screenshots/*.png ui-screenshots/ || true
+          fi
+          # Fallback extraction from .xcresult if sandbox blocked /tmp writes
+          if [ -z "$(ls -A ui-screenshots 2>/dev/null)" ] && [ -d build/UITestResults.xcresult ]; then
+            mkdir -p ui-screenshots-raw
+            xcrun xcresulttool export attachments --path build/UITestResults.xcresult --output-path ui-screenshots-raw || true
+            python3 - << 'PY'
+          import json, os, shutil
+          raw_dir = "ui-screenshots-raw"
+          out_dir = "ui-screenshots"
+          manifest_path = os.path.join(raw_dir, "manifest.json")
+          if os.path.exists(manifest_path):
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              for test_entry in data:
+                  for att in test_entry.get("attachments", []):
+                      src = os.path.join(raw_dir, att.get("exportedFileName", ""))
+                      suggested = att.get("suggestedHumanReadableName", "")
+                      if os.path.exists(src) and suggested.endswith(".png"):
+                          clean = suggested.split("_0_")[0]
+                          if not clean.endswith(".png"):
+                              clean += ".png"
+                          shutil.copy2(src, os.path.join(out_dir, clean))
+          PY
+          fi
+          ls -lh ui-screenshots/
+      - name: Upload iOS Simulator Screenshots artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RallyCopilotApp-UI-Screenshots
+          path: App/ui-screenshots/
+          retention-days: 14
