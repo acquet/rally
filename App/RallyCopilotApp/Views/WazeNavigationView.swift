@@ -138,7 +138,9 @@ struct WazeNavigationView: View {
 
     private var navigationMap: some View {
         Map(position: $cameraPosition) {
-            UserAnnotation()
+            if !appState.isSimulatedDrive {
+                UserAnnotation()
+            }
 
             // Active Route Polyline & Severity-Colored Corners (round joins avoid hairpin miter spikes)
             if (appState.navigationPhase == .previewingRoute || appState.navigationPhase == .navigating),
@@ -162,7 +164,8 @@ struct WazeNavigationView: View {
                     }
                 }
 
-                if let first = pkg.samples.first {
+                if appState.navigationPhase == .previewingRoute || appState.currentDistanceS < 30.0,
+                   let first = pkg.samples.first {
                     Annotation("Départ", coordinate: CLLocationCoordinate2D(latitude: first.latitude, longitude: first.longitude)) {
                         Circle()
                             .fill(.green)
@@ -312,14 +315,22 @@ struct WazeNavigationView: View {
                 cameraPosition = .camera(cam)
             }
         } else {
-            // 2D North-Up overview of remaining route
+            // 2D North-Up overview of remaining route (explicit pitch: 0 & heading: 0 resets 3D tilt cleanly)
             if let samples = appState.activePackage?.samples, !samples.isEmpty {
                 let remaining = samples.filter { $0.s >= max(0.0, appState.currentDistanceS - 50.0) }
                 let coords = (remaining.count >= 2 ? remaining : samples).map {
                     GeoCoordinate(latitude: $0.latitude, longitude: $0.longitude)
                 }
-                if let region = boundingRegion(for: coords, paddingFactor: 2.15, southShiftRatio: -0.10) {
-                    cameraPosition = .region(region)
+                if let region = boundingRegion(for: coords, paddingFactor: 1.85, southShiftRatio: -0.05) {
+                    let latMeters = region.span.latitudeDelta * 111_000.0
+                    let lonMeters = region.span.longitudeDelta * 111_000.0 * cos(region.center.latitude * .pi / 180.0)
+                    let camDistance = max(1200.0, max(latMeters * 1.45, lonMeters * 2.2))
+                    cameraPosition = .camera(MapCamera(
+                        centerCoordinate: region.center,
+                        distance: camDistance,
+                        heading: 0.0,
+                        pitch: 0.0
+                    ))
                 }
             } else {
                 centerOnUser(animated: false)
@@ -602,28 +613,33 @@ struct WazeNavigationView: View {
                 // Selected Route Summary Metrics
                 if let cand = appState.selectedCandidate {
                     let cornerCount = appState.activePackage?.paceNotes.count ?? 0
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    HStack(alignment: .center, spacing: 6) {
                         Text(formatDuration(cand.durationSeconds))
-                            .font(.title2.weight(.black))
+                            .font(.title3.weight(.black))
                             .foregroundStyle(.green)
                             .lineLimit(1)
+                            .fixedSize()
                         Text(formatDistance(cand.distanceMeters))
                             .font(.subheadline.bold())
                             .foregroundStyle(.white)
                             .lineLimit(1)
+                            .fixedSize()
                         Text("• \(cornerCount) vir.")
                             .font(.caption.bold())
                             .foregroundStyle(.cyan)
                             .lineLimit(1)
+                            .fixedSize()
                         Spacer(minLength: 2)
                         if appState.trafficStatus != .unknown {
                             trafficStatusPill
+                                .fixedSize()
                         }
                         Text("\(Int(cand.sinuosityDegPerKm))°/km")
                             .font(.caption2.bold().monospacedDigit())
                             .lineLimit(1)
+                            .fixedSize()
                             .foregroundStyle(.yellow)
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 3)
                             .background(.yellow.opacity(0.16), in: Capsule())
                     }
@@ -769,14 +785,14 @@ struct WazeNavigationView: View {
 
     private var navigatingBottomTripBar: some View {
         VStack(spacing: 8) {
-            // Compact Speed Telemetry Strip (Moy / Max / Alt / Pente)
-            HStack(spacing: 10) {
+            // Compact Speed Telemetry Strip (Moy / Max / Alt / Pente — hides Alt/Pente if route lacks DEM)
+            HStack(spacing: 12) {
                 telemetryStat(icon: "speedometer", label: "Moy", value: "\(appState.tripAverageSpeedKmh) km/h", tint: .cyan)
                 telemetryStat(icon: "flame.fill", label: "Max", value: "\(appState.tripMaxSpeedKmh) km/h", tint: .orange)
-                if let alt = appState.currentAltitudeMeters {
+                if let alt = appState.currentAltitudeMeters, alt != 0 {
                     telemetryStat(icon: "mountain.2.fill", label: "Alt", value: "\(alt) m", tint: .white)
                 }
-                if let slope = appState.currentSlopePercent {
+                if appState.hasElevationData, let slope = appState.currentSlopePercent {
                     let sign = slope > 0 ? "+" : ""
                     telemetryStat(icon: "arrow.up.right", label: "Pente", value: "\(sign)\(slope)%", tint: abs(slope) >= 7 ? .yellow : .secondary)
                 }

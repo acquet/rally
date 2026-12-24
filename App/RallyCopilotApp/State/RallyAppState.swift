@@ -97,6 +97,17 @@ public final class RallyAppState {
     public var currentHeadingDegrees: Double = 0.0
     public var currentDistanceS: Double = 0.0
     public var currentAltitudeMeters: Int?
+    public var hasElevationData: Bool {
+        guard let samples = activePackage?.samples, samples.count >= 2 else { return false }
+        var minEle = Double.greatestFiniteMagnitude
+        var maxEle = -Double.greatestFiniteMagnitude
+        for s in samples {
+            minEle = min(minEle, s.elevation)
+            maxEle = max(maxEle, s.elevation)
+        }
+        return (maxEle - minEle) >= 3.0
+    }
+
     public var currentSlopePercent: Int?
     public var currentGPSAccuracyMeters: Double?
     public var isReducedGPSAccuracy: Bool = false
@@ -890,8 +901,13 @@ public final class RallyAppState {
         if let samples = activePackage?.samples,
            let idx = nearestSampleIndex(atS: s, in: samples) {
             let sPt = samples[idx]
-            currentAltitudeMeters = Int(sPt.elevation.rounded())
-            currentSlopePercent = Int((sPt.slope * 100.0).rounded())
+            if hasElevationData {
+                currentAltitudeMeters = Int(sPt.elevation.rounded())
+                currentSlopePercent = Int((sPt.slope * 100.0).rounded())
+            } else {
+                currentAltitudeMeters = currentCoordinate?.altitude.flatMap { abs($0) > 1.0 ? Int($0.rounded()) : nil }
+                currentSlopePercent = nil
+            }
         }
 
         if let notes = activePackage?.paceNotes,
