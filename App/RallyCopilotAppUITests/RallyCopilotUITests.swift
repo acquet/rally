@@ -64,6 +64,19 @@ final class RallyCopilotUITests: XCTestCase {
         sleep(3)
         captureScreenshot(named: "05_nav_3d_driving_1", outputDir: screenshotOutputDir)
 
+        // 5b. Pan map manually -> verify camera detaches & 'Recentrer' appears, then tap 'Recentrer' to magnet-lock 3D heading-up
+        let dragStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: 0.52))
+        let dragEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.82, dy: 0.65))
+        dragStart.press(forDuration: 0.05, thenDragTo: dragEnd)
+        let recenterBtn = app.buttons["recenterButton"]
+        XCTAssertTrue(recenterBtn.waitForExistence(timeout: 4.0), "Dragging the map must reveal 'recenterButton'")
+        captureScreenshot(named: "05b_nav_panned_recenter", outputDir: screenshotOutputDir)
+
+        recenterBtn.tap()
+        sleep(2)
+        XCTAssertFalse(recenterBtn.exists, "Tapping 'Recentrer' must re-lock camera onto vehicle heading")
+        captureScreenshot(named: "05c_nav_recentered_3d", outputDir: screenshotOutputDir)
+
         // 6. Open Waze Quick Report Sheet while driving and drop a Bump alert
         let reportButton = app.buttons["quickReportButton"]
         XCTAssertTrue(reportButton.waitForExistence(timeout: 4.0), "Quick report '+' button must exist while driving")

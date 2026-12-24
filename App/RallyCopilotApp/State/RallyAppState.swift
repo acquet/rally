@@ -728,7 +728,7 @@ public final class RallyAppState {
                 // Passive tracking keeps the Waze map, chevron, heading, speedometer, and nearby speed sign alive!
                 self.displayCoordinate = fused.coordinate
                 self.currentSpeedMPS = fused.speedMPS
-                self.currentHeadingDegrees = fused.headingDegrees
+                self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, fused.headingDegrees, weightSecond: 0.45)
                 self.maybeRefreshNearbyIdleContext(around: fused.coordinate)
                 return
             }

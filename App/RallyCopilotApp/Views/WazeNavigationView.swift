@@ -19,14 +19,26 @@ struct WazeNavigationView: View {
     @State private var isFollowingUser: Bool = true
     @State private var is3DMode: Bool = true
     @State private var mapCenterCoordinate: GeoCoordinate?
+    @State private var mapCameraHeading: Double = 0.0
+    @State private var recenterNonce: Int = 0
     @State private var hasPerformedInitialCenter: Bool = false
 
     private var activeCarCoordinate: GeoCoordinate? {
         appState.displayCoordinate ?? appState.currentCoordinate
     }
 
-    private var shouldRotateArrowZero: Bool {
-        appState.navigationPhase == .navigating && is3DMode && isFollowingUser
+    private var isHeadingUpLocked: Bool {
+        (appState.navigationPhase == .navigating || appState.navigationPhase == .idle)
+            && isFollowingUser
+            && is3DMode
+    }
+
+    private var arrowRotationDegrees: Double {
+        isHeadingUpLocked ? 0.0 : (appState.currentHeadingDegrees - mapCameraHeading)
+    }
+
+    private var shouldShowRecenterButton: Bool {
+        !isFollowingUser || (appState.navigationPhase == .navigating && !is3DMode)
     }
 
     var body: some View {
@@ -71,7 +83,7 @@ struct WazeNavigationView: View {
         .onAppear {
             if !hasPerformedInitialCenter, activeCarCoordinate != nil {
                 hasPerformedInitialCenter = true
-                centerOnUser(animated: false)
+                lockCameraToVehicle()
             } else if !hasPerformedInitialCenter {
                 // Default fallback camera framed on southern France instead of world view
                 let france = CLLocationCoordinate2D(latitude: 43.9775, longitude: 7.3917)
@@ -86,28 +98,25 @@ struct WazeNavigationView: View {
             guard newCoord != nil else { return }
             if !hasPerformedInitialCenter && appState.navigationPhase == .idle {
                 hasPerformedInitialCenter = true
-                centerOnUser(animated: false)
+                lockCameraToVehicle()
                 return
             }
-            if isFollowingUser {
-                if appState.navigationPhase == .navigating && is3DMode {
-                    updateDrivingCamera(animated: false)
-                } else if appState.navigationPhase == .idle {
-                    centerOnUser(animated: false)
-                }
+            if isHeadingUpLocked {
+                lockCameraToVehicle()
             }
         }
         .onChange(of: appState.currentHeadingDegrees) { _, _ in
-            if appState.navigationPhase == .navigating && is3DMode && isFollowingUser {
-                updateDrivingCamera(animated: false)
+            if isHeadingUpLocked {
+                lockCameraToVehicle()
             }
         }
         .onChange(of: appState.navigationPhase) { _, phase in
             switch phase {
             case .idle:
+                recenterNonce &+= 1
                 isFollowingUser = true
                 is3DMode = true
-                centerOnUser(animated: false)
+                lockCameraToVehicle()
             case .pickingOnMap:
                 isFollowingUser = false
                 if mapCenterCoordinate == nil {
@@ -117,9 +126,10 @@ struct WazeNavigationView: View {
                 isFollowingUser = false
                 fitRoutePreview(animated: false)
             case .navigating:
+                recenterNonce &+= 1
                 isFollowingUser = true
                 is3DMode = true
-                updateDrivingCamera(animated: false)
+                lockCameraToVehicle()
             }
         }
         .onChange(of: appState.selectedCandidateId) { _, _ in
@@ -254,7 +264,7 @@ struct WazeNavigationView: View {
                         Image(systemName: "location.north.fill")
                             .font(.system(size: 18, weight: .black))
                             .foregroundStyle(.white)
-                            .rotationEffect(.degrees(shouldRotateArrowZero ? 0 : appState.currentHeadingDegrees))
+                            .rotationEffect(.degrees(arrowRotationDegrees))
                     }
                     .shadow(color: .cyan.opacity(0.55), radius: 6)
                 }
@@ -264,33 +274,44 @@ struct WazeNavigationView: View {
         .onMapCameraChange(frequency: .continuous) { context in
             let c = context.region.center
             mapCenterCoordinate = GeoCoordinate(latitude: c.latitude, longitude: c.longitude)
+            mapCameraHeading = context.camera.heading
         }
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 12).onChanged { _ in
-                if isFollowingUser && appState.navigationPhase != .previewingRoute {
-                    isFollowingUser = false
-                }
+        .onChange(of: cameraPosition) { _, newPos in
+            if newPos.positionedByUser && isFollowingUser && appState.navigationPhase != .previewingRoute {
+                isFollowingUser = false
             }
-        )
+        }
     }
 
     // MARK: - Camera Framing Helpers
 
-    private func centerOnUser(animated: Bool) {
+    /// Waze-style 3D heading-up magnet lock for BOTH Idle free-driving and Active navigation.
+    /// Uses a tiny alternating epsilon keyed by `recenterNonce` so SwiftUI's `MapCameraPosition`
+    /// Equatable check never drops a forced recenter tap when the car is stationary.
+    private func lockCameraToVehicle() {
         guard let car = activeCarCoordinate else { return }
-        let cam = MapCamera(
-            centerCoordinate: CLLocationCoordinate2D(latitude: car.latitude, longitude: car.longitude),
-            distance: 1100.0,
-            heading: 0.0,
-            pitch: 0.0
-        )
-        if animated {
-            withAnimation(.easeInOut(duration: 0.35)) {
-                cameraPosition = .camera(cam)
-            }
-        } else {
-            cameraPosition = .camera(cam)
-        }
+        let speedKmh = appState.currentSpeedMPS * 3.6
+        let isNav = (appState.navigationPhase == .navigating)
+        let lookaheadMeters = isNav
+            ? min(90.0, max(28.0, 28.0 + speedKmh * 0.55))
+            : min(65.0, max(20.0, 20.0 + speedKmh * 0.45))
+        let headingRad = appState.currentHeadingDegrees * .pi / 180.0
+        let proj = LocalENUProjection(origin: car)
+        let lookaheadGeo = proj.toGeodetic(ENUCoordinate(
+            east: sin(headingRad) * lookaheadMeters,
+            north: cos(headingRad) * lookaheadMeters,
+            up: 0.0
+        ))
+        let baseDistance = min(560.0, max(260.0, 260.0 + speedKmh * 2.8))
+        let epsilon = (recenterNonce % 2 == 0) ? 0.0 : 0.05
+        let pitch: Double = isNav ? 56.0 : 48.0
+
+        cameraPosition = .camera(MapCamera(
+            centerCoordinate: CLLocationCoordinate2D(latitude: lookaheadGeo.latitude, longitude: lookaheadGeo.longitude),
+            distance: baseDistance + epsilon,
+            heading: appState.currentHeadingDegrees,
+            pitch: pitch
+        ))
     }
 
     private func fitRoutePreview(animated: Bool) {
@@ -312,53 +333,26 @@ struct WazeNavigationView: View {
         }
     }
 
-    private func updateDrivingCamera(animated: Bool) {
-        guard let car = activeCarCoordinate else { return }
-        if is3DMode {
-            let speedKmh = appState.currentSpeedMPS * 3.6
-            let lookaheadMeters = min(90.0, max(35.0, 35.0 + speedKmh * 0.55))
-            let headingRad = appState.currentHeadingDegrees * .pi / 180.0
-            let proj = LocalENUProjection(origin: car)
-            let lookaheadGeo = proj.toGeodetic(ENUCoordinate(
-                east: sin(headingRad) * lookaheadMeters,
-                north: cos(headingRad) * lookaheadMeters,
-                up: 0.0
-            ))
-            let distance = min(560.0, max(280.0, 260.0 + speedKmh * 2.8))
-            let cam = MapCamera(
-                centerCoordinate: CLLocationCoordinate2D(latitude: lookaheadGeo.latitude, longitude: lookaheadGeo.longitude),
-                distance: distance,
-                heading: appState.currentHeadingDegrees,
-                pitch: 58.0
-            )
-            if animated {
-                withAnimation(.linear(duration: 0.16)) {
-                    cameraPosition = .camera(cam)
-                }
-            } else {
-                cameraPosition = .camera(cam)
+    private func update2DOverviewCamera() {
+        // 2D North-Up overview of remaining route (explicit pitch: 0 & heading: 0 resets 3D tilt cleanly)
+        if let samples = appState.activePackage?.samples, !samples.isEmpty {
+            let remaining = samples.filter { $0.s >= max(0.0, appState.currentDistanceS - 50.0) }
+            let coords = (remaining.count >= 2 ? remaining : samples).map {
+                GeoCoordinate(latitude: $0.latitude, longitude: $0.longitude)
+            }
+            if let region = boundingRegion(for: coords, paddingFactor: 1.95, southShiftRatio: -0.08) {
+                let latMeters = region.span.latitudeDelta * 111_000.0
+                let lonMeters = region.span.longitudeDelta * 111_000.0 * cos(region.center.latitude * .pi / 180.0)
+                let camDistance = max(1800.0, max(latMeters * 2.25, lonMeters * 2.9))
+                cameraPosition = .camera(MapCamera(
+                    centerCoordinate: region.center,
+                    distance: camDistance,
+                    heading: 0.0,
+                    pitch: 0.0
+                ))
             }
         } else {
-            // 2D North-Up overview of remaining route (explicit pitch: 0 & heading: 0 resets 3D tilt cleanly)
-            if let samples = appState.activePackage?.samples, !samples.isEmpty {
-                let remaining = samples.filter { $0.s >= max(0.0, appState.currentDistanceS - 50.0) }
-                let coords = (remaining.count >= 2 ? remaining : samples).map {
-                    GeoCoordinate(latitude: $0.latitude, longitude: $0.longitude)
-                }
-                if let region = boundingRegion(for: coords, paddingFactor: 1.95, southShiftRatio: -0.08) {
-                    let latMeters = region.span.latitudeDelta * 111_000.0
-                    let lonMeters = region.span.longitudeDelta * 111_000.0 * cos(region.center.latitude * .pi / 180.0)
-                    let camDistance = max(1800.0, max(latMeters * 2.25, lonMeters * 2.9))
-                    cameraPosition = .camera(MapCamera(
-                        centerCoordinate: region.center,
-                        distance: camDistance,
-                        heading: 0.0,
-                        pitch: 0.0
-                    ))
-                }
-            } else {
-                centerOnUser(animated: false)
-            }
+            lockCameraToVehicle()
         }
     }
 
@@ -853,14 +847,19 @@ struct WazeNavigationView: View {
             speedClusterView
             Spacer()
             VStack(spacing: 8) {
-                if !isFollowingUser {
+                if shouldShowRecenterButton {
                     recenterCapsuleButton
                 }
                 quickReportCircleButton
                 Button {
                     is3DMode.toggle()
-                    isFollowingUser = true
-                    updateDrivingCamera(animated: false)
+                    if is3DMode {
+                        recenterNonce &+= 1
+                        isFollowingUser = true
+                        lockCameraToVehicle()
+                    } else {
+                        update2DOverviewCamera()
+                    }
                 } label: {
                     Text(is3DMode ? "2D" : "3D")
                         .font(.caption.bold())
@@ -1098,12 +1097,10 @@ struct WazeNavigationView: View {
 
     private var recenterCapsuleButton: some View {
         Button {
+            recenterNonce &+= 1
             isFollowingUser = true
-            if appState.navigationPhase == .navigating {
-                updateDrivingCamera(animated: true)
-            } else {
-                centerOnUser(animated: true)
-            }
+            is3DMode = true
+            lockCameraToVehicle()
         } label: {
             Label("Recentrer", systemImage: "location.north.fill")
                 .font(.caption.bold())
@@ -1114,6 +1111,7 @@ struct WazeNavigationView: View {
                 .overlay(Capsule().stroke(.cyan, lineWidth: 1.5))
                 .foregroundStyle(.cyan)
         }
+        .buttonStyle(.plain)
         .accessibilityIdentifier("recenterButton")
     }
 

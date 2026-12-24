@@ -106,7 +106,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.activityType = .automotiveNavigation
         locationManager.distanceFilter = kCLDistanceFilterNone
-        locationManager.headingFilter = 2.0
+        locationManager.headingFilter = 1.0
         locationManager.pausesLocationUpdatesAutomatically = false
         authorizationStatus = locationManager.authorizationStatus
         isReducedAccuracy = (locationManager.accuracyAuthorization == .reducedAccuracy)
