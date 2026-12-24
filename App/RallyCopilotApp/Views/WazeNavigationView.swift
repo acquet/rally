@@ -91,15 +91,15 @@ struct WazeNavigationView: View {
             }
             if isFollowingUser {
                 if appState.navigationPhase == .navigating && is3DMode {
-                    updateDrivingCamera(animated: true)
+                    updateDrivingCamera(animated: false)
                 } else if appState.navigationPhase == .idle {
-                    centerOnUser(animated: true)
+                    centerOnUser(animated: false)
                 }
             }
         }
         .onChange(of: appState.currentHeadingDegrees) { _, _ in
             if appState.navigationPhase == .navigating && is3DMode && isFollowingUser {
-                updateDrivingCamera(animated: true)
+                updateDrivingCamera(animated: false)
             }
         }
         .onChange(of: appState.navigationPhase) { _, phase in
@@ -107,7 +107,7 @@ struct WazeNavigationView: View {
             case .idle:
                 isFollowingUser = true
                 is3DMode = true
-                centerOnUser(animated: true)
+                centerOnUser(animated: false)
             case .pickingOnMap:
                 isFollowingUser = false
                 if mapCenterCoordinate == nil {
@@ -115,21 +115,21 @@ struct WazeNavigationView: View {
                 }
             case .previewingRoute:
                 isFollowingUser = false
-                fitRoutePreview(animated: true)
+                fitRoutePreview(animated: false)
             case .navigating:
                 isFollowingUser = true
                 is3DMode = true
-                updateDrivingCamera(animated: true)
+                updateDrivingCamera(animated: false)
             }
         }
         .onChange(of: appState.selectedCandidateId) { _, _ in
             if appState.navigationPhase == .previewingRoute {
-                fitRoutePreview(animated: true)
+                fitRoutePreview(animated: false)
             }
         }
         .onChange(of: appState.activePackage?.id) { _, _ in
             if appState.navigationPhase == .previewingRoute {
-                fitRoutePreview(animated: true)
+                fitRoutePreview(animated: false)
             }
         }
     }
@@ -140,19 +140,25 @@ struct WazeNavigationView: View {
         Map(position: $cameraPosition) {
             UserAnnotation()
 
-            // Active Route Polyline & Severity-Colored Corners
+            // Active Route Polyline & Severity-Colored Corners (round joins avoid hairpin miter spikes)
             if (appState.navigationPhase == .previewingRoute || appState.navigationPhase == .navigating),
                let pkg = appState.activePackage, pkg.samples.count >= 2 {
                 MapPolyline(coordinates: pkg.samples.map {
                     CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
                 })
-                .stroke(.cyan.opacity(0.60), lineWidth: 7)
+                .stroke(
+                    .cyan.opacity(0.75),
+                    style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
+                )
 
                 ForEach(pkg.paceNotes) { note in
                     let segCoords = cornerCoordinates(for: note, in: pkg.samples)
                     if segCoords.count >= 2 {
                         MapPolyline(coordinates: segCoords)
-                            .stroke(RallyTheme.color(for: note.severity), lineWidth: 8)
+                            .stroke(
+                                RallyTheme.color(for: note.severity),
+                                style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round)
+                            )
                     }
                 }
 
@@ -240,9 +246,9 @@ struct WazeNavigationView: View {
         } else {
             return
         }
-        guard let region = boundingRegion(for: coords, paddingFactor: 1.55, southShiftRatio: 0.16) else { return }
+        guard let region = boundingRegion(for: coords, paddingFactor: 1.95, southShiftRatio: 0.06) else { return }
         if animated {
-            withAnimation(.easeInOut(duration: 0.45)) {
+            withAnimation(.easeInOut(duration: 0.35)) {
                 cameraPosition = .region(region)
             }
         } else {
@@ -254,7 +260,7 @@ struct WazeNavigationView: View {
         guard let car = activeCarCoordinate else { return }
         if is3DMode {
             let speedKmh = appState.currentSpeedMPS * 3.6
-            let lookaheadMeters = min(80.0, max(28.0, 28.0 + speedKmh * 0.45))
+            let lookaheadMeters = min(90.0, max(35.0, 35.0 + speedKmh * 0.55))
             let headingRad = appState.currentHeadingDegrees * .pi / 180.0
             let proj = LocalENUProjection(origin: car)
             let lookaheadGeo = proj.toGeodetic(ENUCoordinate(
@@ -262,7 +268,7 @@ struct WazeNavigationView: View {
                 north: cos(headingRad) * lookaheadMeters,
                 up: 0.0
             ))
-            let distance = min(460.0, max(220.0, 220.0 + speedKmh * 2.2))
+            let distance = min(560.0, max(280.0, 260.0 + speedKmh * 2.8))
             let cam = MapCamera(
                 centerCoordinate: CLLocationCoordinate2D(latitude: lookaheadGeo.latitude, longitude: lookaheadGeo.longitude),
                 distance: distance,
@@ -270,7 +276,7 @@ struct WazeNavigationView: View {
                 pitch: 58.0
             )
             if animated {
-                withAnimation(.linear(duration: 0.22)) {
+                withAnimation(.linear(duration: 0.16)) {
                     cameraPosition = .camera(cam)
                 }
             } else {
@@ -283,17 +289,11 @@ struct WazeNavigationView: View {
                 let coords = (remaining.count >= 2 ? remaining : samples).map {
                     GeoCoordinate(latitude: $0.latitude, longitude: $0.longitude)
                 }
-                if let region = boundingRegion(for: coords, paddingFactor: 1.45, southShiftRatio: 0.04) {
-                    if animated {
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            cameraPosition = .region(region)
-                        }
-                    } else {
-                        cameraPosition = .region(region)
-                    }
+                if let region = boundingRegion(for: coords, paddingFactor: 2.05, southShiftRatio: -0.02) {
+                    cameraPosition = .region(region)
                 }
             } else {
-                centerOnUser(animated: animated)
+                centerOnUser(animated: false)
             }
         }
     }
@@ -515,12 +515,13 @@ struct WazeNavigationView: View {
                     .lineLimit(1)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-                    .background(
-                        appState.preferSmallRoads ? Color.cyan.opacity(0.32) : Color.black.opacity(0.82),
-                        in: Capsule()
+                    .background(Color.black.opacity(0.86), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .fill(appState.preferSmallRoads ? Color.cyan.opacity(0.20) : Color.clear)
                     )
                     .overlay(
-                        Capsule().stroke(appState.preferSmallRoads ? Color.cyan : Color.white.opacity(0.22), lineWidth: 1)
+                        Capsule().stroke(appState.preferSmallRoads ? Color.cyan : Color.white.opacity(0.24), lineWidth: 1.2)
                     )
                     .foregroundStyle(appState.preferSmallRoads ? .cyan : .white)
             }
@@ -702,15 +703,16 @@ struct WazeNavigationView: View {
                 Button {
                     is3DMode.toggle()
                     isFollowingUser = true
-                    updateDrivingCamera(animated: true)
+                    updateDrivingCamera(animated: false)
                 } label: {
                     Text(is3DMode ? "2D" : "3D")
                         .font(.caption.bold())
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .background(.black.opacity(0.84), in: Circle())
-                        .overlay(Circle().stroke(.white.opacity(0.28), lineWidth: 1.2))
+                        .background(.black.opacity(0.88), in: Circle())
+                        .overlay(Circle().stroke(.cyan.opacity(0.55), lineWidth: 1.4))
                 }
+                .buttonStyle(.plain)
                 .accessibilityIdentifier("toggle2D3DButton")
                 .accessibilityLabel(is3DMode ? "Vue 2D" : "Vue 3D")
             }
@@ -893,9 +895,14 @@ struct WazeNavigationView: View {
     private func topPaceNoteCard(_ note: PaceNote) -> some View {
         let accent = RallyTheme.color(for: note.severity)
         let dist = Int((appState.distanceToUpcomingNote ?? 0.0).rounded())
-        let displayPhrase = (appState.activeSpokenBanner != nil && appState.isNavigating)
-            ? appState.activeSpokenBanner!.text
-            : note.spokenText
+        let displayPhrase: String = {
+            if let spoken = appState.activeSpokenBanner,
+               appState.isNavigating,
+               abs(spoken.featureDistanceS - note.distanceStart) < 15.0 {
+                return cleanTrailingConnector(spoken.text)
+            }
+            return cleanTrailingConnector(note.spokenText)
+        }()
 
         return VStack(spacing: 6) {
             HStack(alignment: .center, spacing: 10) {
@@ -1014,7 +1021,7 @@ struct WazeNavigationView: View {
             Image(systemName: RallyTheme.arrowSystemName(direction: nextNote.direction, severity: nextNote.severity))
                 .font(.caption.bold())
                 .foregroundStyle(RallyTheme.color(for: nextNote.severity))
-            Text(nextNote.spokenText)
+            Text(cleanTrailingConnector(nextNote.spokenText))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(1)
@@ -1026,6 +1033,16 @@ struct WazeNavigationView: View {
     }
 
     // MARK: - Formatting Helpers
+
+    private func cleanTrailingConnector(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in [", sur", ", et", " sur", " et", ","] {
+            if s.lowercased().hasSuffix(suffix) {
+                s = String(s.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return s
+    }
 
     private func cornerCoordinates(for note: PaceNote, in samples: [RoadSample]) -> [CLLocationCoordinate2D] {
         samples

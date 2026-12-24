@@ -33,7 +33,7 @@ struct SettingsView: View {
                     }
 
                     Picker("Choisir la voix", selection: $selectedVoiceId) {
-                        Text("Auto (Meilleure voix FR neuronale)").tag("__auto__")
+                        Text("Auto (FR)").tag("__auto__")
                         ForEach(installedVoices) { v in
                             Text("\(v.name) — \(v.qualityBadge)").tag(v.id)
                         }
@@ -107,8 +107,8 @@ struct SettingsView: View {
 
                 Section("Mode d'Affichage & Sécurité") {
                     Picker("Environnement", selection: $appState.audioConfig.drivingMode) {
-                        Text("Route Ouverte (défensif)").tag(DrivingDisplayMode.openRoad)
-                        Text("Session / Circuit").tag(DrivingDisplayMode.closedSession)
+                        Text("Route Ouverte").tag(DrivingDisplayMode.openRoad)
+                        Text("Circuit / Session").tag(DrivingDisplayMode.closedSession)
                     }
                 }
 
