@@ -65,6 +65,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     private var latestRawUserAccel = Vector3D.zero
     private var latestCompassHeadingDegrees: Double?
     private var isRunning = false
+    private var isPassiveTracking = false
     private var imuPublishCounter = 0
 
     public var onStateUpdate: (@MainActor (FusedVehicleState, CalibrationStatus) -> Void)?
@@ -113,6 +114,29 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         }
     }
 
+    /// Starts lightweight foreground GPS & compass tracking (no 50 Hz IMU, no background mode)
+    /// so the map continuously tracks the user's live position, heading, and speed while idle.
+    public func startPassiveTracking() {
+        isPassiveTracking = true
+        if authorizationStatus == .notDetermined {
+            locationManager.requestWhenInUseAuthorization()
+        }
+        if authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse {
+            locationManager.startUpdatingLocation()
+            if CLLocationManager.headingAvailable() {
+                locationManager.startUpdatingHeading()
+            }
+        }
+    }
+
+    public func stopPassiveTracking() {
+        isPassiveTracking = false
+        if !isRunning {
+            locationManager.stopUpdatingLocation()
+            locationManager.stopUpdatingHeading()
+        }
+    }
+
     public func start() {
         guard !isRunning else { return }
         isRunning = true
@@ -137,9 +161,16 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     public func stop() {
         guard isRunning else { return }
         isRunning = false
-        locationManager.stopUpdatingLocation()
-        locationManager.stopUpdatingHeading()
         motionPump.stop()
+        let bgModes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        if bgModes.contains("location") {
+            locationManager.allowsBackgroundLocationUpdates = false
+            locationManager.showsBackgroundLocationIndicator = false
+        }
+        if !isPassiveTracking {
+            locationManager.stopUpdatingLocation()
+            locationManager.stopUpdatingHeading()
+        }
     }
 
     public func recalibrateMount() {
@@ -202,8 +233,12 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
             self.isReducedAccuracy = reduced
             if self.isRunning {
                 self.configureBackgroundLocationSafely()
-                if status == .authorizedAlways || status == .authorizedWhenInUse {
-                    self.locationManager.startUpdatingLocation()
+            }
+            if (self.isRunning || self.isPassiveTracking),
+               (status == .authorizedAlways || status == .authorizedWhenInUse) {
+                self.locationManager.startUpdatingLocation()
+                if CLLocationManager.headingAvailable() {
+                    self.locationManager.startUpdatingHeading()
                 }
             }
             self.onAuthorizationChange?(status)
@@ -214,7 +249,13 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         let heading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
         guard heading >= 0 else { return }
         Task { @MainActor [weak self] in
-            self?.latestCompassHeadingDegrees = heading
+            guard let self else { return }
+            self.latestCompassHeadingDegrees = heading
+            if var state = self.latestState, state.speedMPS < 2.0 {
+                state.headingDegrees = heading
+                self.latestState = state
+                self.onStateUpdate?(state, self.calibrationStatus)
+            }
         }
     }
 

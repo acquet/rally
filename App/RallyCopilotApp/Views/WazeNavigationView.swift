@@ -1,0 +1,1056 @@
+import CoreGeo
+import CoreLocation
+import Enrichment
+import MapKit
+import PaceNoteEngine
+import SensorFusion
+import SwiftUI
+
+/// Primary Waze-style Navigation & Rally Co-Driver view:
+/// - Full-screen interactive map (follows user in idle, frames route in preview, 3D heading-up in navigation)
+/// - Floating search bar ("Où allez-vous ?") + "Petites routes" toggle in idle
+/// - Crosshair picker mode ("Choisir sur la carte")
+/// - Clean route preview card with candidate pills + single-line "Y aller" / "Simuler" actions
+/// - Live 3D guidance HUD with top next-call rally card, turn-by-turn GPS strip, circular speedometer & ETA bar.
+struct WazeNavigationView: View {
+    @Bindable var appState: RallyAppState
+
+    @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var isFollowingUser: Bool = true
+    @State private var is3DMode: Bool = true
+    @State private var mapCenterCoordinate: GeoCoordinate?
+    @State private var hasPerformedInitialCenter: Bool = false
+
+    private var activeCarCoordinate: GeoCoordinate? {
+        appState.displayCoordinate ?? appState.currentCoordinate
+    }
+
+    private var shouldRotateArrowZero: Bool {
+        appState.navigationPhase == .navigating && is3DMode && isFollowingUser
+    }
+
+    var body: some View {
+        ZStack {
+            navigationMap
+                .ignoresSafeArea()
+
+            // Crosshair overlay in map destination picker mode
+            if appState.navigationPhase == .pickingOnMap {
+                mapPickerCrosshair
+            }
+
+            // Phase-specific floating overlays
+            VStack(spacing: 8) {
+                switch appState.navigationPhase {
+                case .idle:
+                    idleTopStrip
+                    errorAndPermissionBanners
+                    Spacer(minLength: 4)
+                    idleBottomSection
+                case .pickingOnMap:
+                    pickerTopStrip
+                    Spacer(minLength: 4)
+                    pickerBottomCard
+                case .previewingRoute:
+                    previewTopStrip
+                    errorAndPermissionBanners
+                    Spacer(minLength: 4)
+                    previewBottomCard
+                case .navigating:
+                    navigatingTopGuidanceStack
+                    errorAndPermissionBanners
+                    Spacer(minLength: 4)
+                    navigatingFloatingControls
+                    navigatingBottomTripBar
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+            .padding(.bottom, 10)
+        }
+        .onAppear {
+            if !hasPerformedInitialCenter, activeCarCoordinate != nil {
+                hasPerformedInitialCenter = true
+                centerOnUser(animated: false)
+            } else if !hasPerformedInitialCenter {
+                // Default fallback camera framed on southern France instead of world view
+                let france = CLLocationCoordinate2D(latitude: 43.9775, longitude: 7.3917)
+                cameraPosition = .region(MKCoordinateRegion(
+                    center: france,
+                    latitudinalMeters: 18_000,
+                    longitudinalMeters: 18_000
+                ))
+            }
+        }
+        .onChange(of: appState.displayCoordinate) { _, newCoord in
+            guard newCoord != nil else { return }
+            if !hasPerformedInitialCenter && appState.navigationPhase == .idle {
+                hasPerformedInitialCenter = true
+                centerOnUser(animated: false)
+                return
+            }
+            if isFollowingUser {
+                if appState.navigationPhase == .navigating && is3DMode {
+                    updateDrivingCamera(animated: true)
+                } else if appState.navigationPhase == .idle {
+                    centerOnUser(animated: true)
+                }
+            }
+        }
+        .onChange(of: appState.currentHeadingDegrees) { _, _ in
+            if appState.navigationPhase == .navigating && is3DMode && isFollowingUser {
+                updateDrivingCamera(animated: true)
+            }
+        }
+        .onChange(of: appState.navigationPhase) { _, phase in
+            switch phase {
+            case .idle:
+                isFollowingUser = true
+                is3DMode = true
+                centerOnUser(animated: true)
+            case .pickingOnMap:
+                isFollowingUser = false
+                if mapCenterCoordinate == nil {
+                    mapCenterCoordinate = activeCarCoordinate
+                }
+            case .previewingRoute:
+                isFollowingUser = false
+                fitRoutePreview(animated: true)
+            case .navigating:
+                isFollowingUser = true
+                is3DMode = true
+                updateDrivingCamera(animated: true)
+            }
+        }
+        .onChange(of: appState.selectedCandidateId) { _, _ in
+            if appState.navigationPhase == .previewingRoute {
+                fitRoutePreview(animated: true)
+            }
+        }
+        .onChange(of: appState.activePackage?.id) { _, _ in
+            if appState.navigationPhase == .previewingRoute {
+                fitRoutePreview(animated: true)
+            }
+        }
+    }
+
+    // MARK: - Full-Screen Interactive Map
+
+    private var navigationMap: some View {
+        Map(position: $cameraPosition) {
+            UserAnnotation()
+
+            // Active Route Polyline & Severity-Colored Corners
+            if (appState.navigationPhase == .previewingRoute || appState.navigationPhase == .navigating),
+               let pkg = appState.activePackage, pkg.samples.count >= 2 {
+                MapPolyline(coordinates: pkg.samples.map {
+                    CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+                })
+                .stroke(.cyan.opacity(0.60), lineWidth: 7)
+
+                ForEach(pkg.paceNotes) { note in
+                    let segCoords = cornerCoordinates(for: note, in: pkg.samples)
+                    if segCoords.count >= 2 {
+                        MapPolyline(coordinates: segCoords)
+                            .stroke(RallyTheme.color(for: note.severity), lineWidth: 8)
+                    }
+                }
+
+                if let first = pkg.samples.first {
+                    Annotation("Départ", coordinate: CLLocationCoordinate2D(latitude: first.latitude, longitude: first.longitude)) {
+                        Circle()
+                            .fill(.green)
+                            .frame(width: 14, height: 14)
+                            .overlay(Circle().stroke(.white, lineWidth: 2.5))
+                            .shadow(color: .black.opacity(0.5), radius: 3)
+                    }
+                }
+
+                if let last = pkg.samples.last {
+                    Annotation("Arrivée", coordinate: CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude)) {
+                        Image(systemName: "flag.checkered.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.white, .red)
+                            .shadow(color: .black.opacity(0.5), radius: 4)
+                    }
+                }
+            }
+
+            // Directional Waze-style Vehicle Chevron
+            if let car = activeCarCoordinate {
+                Annotation("", coordinate: CLLocationCoordinate2D(latitude: car.latitude, longitude: car.longitude)) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.cyan.opacity(0.22))
+                            .frame(width: 48, height: 48)
+                        Circle()
+                            .fill(Color(red: 0.04, green: 0.14, blue: 0.24).opacity(0.95))
+                            .frame(width: 36, height: 36)
+                        Circle()
+                            .stroke(.cyan, lineWidth: 2.5)
+                            .frame(width: 36, height: 36)
+                        Image(systemName: "location.north.fill")
+                            .font(.system(size: 18, weight: .black))
+                            .foregroundStyle(.white)
+                            .rotationEffect(.degrees(shouldRotateArrowZero ? 0 : appState.currentHeadingDegrees))
+                    }
+                    .shadow(color: .cyan.opacity(0.55), radius: 6)
+                }
+            }
+        }
+        .mapStyle(.standard(elevation: .realistic, emphasis: .muted))
+        .onMapCameraChange(frequency: .continuous) { context in
+            let c = context.region.center
+            mapCenterCoordinate = GeoCoordinate(latitude: c.latitude, longitude: c.longitude)
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12).onChanged { _ in
+                if isFollowingUser && appState.navigationPhase != .previewingRoute {
+                    isFollowingUser = false
+                }
+            }
+        )
+    }
+
+    // MARK: - Camera Framing Helpers
+
+    private func centerOnUser(animated: Bool) {
+        guard let car = activeCarCoordinate else { return }
+        let cam = MapCamera(
+            centerCoordinate: CLLocationCoordinate2D(latitude: car.latitude, longitude: car.longitude),
+            distance: 1100.0,
+            heading: 0.0,
+            pitch: 0.0
+        )
+        if animated {
+            withAnimation(.easeInOut(duration: 0.35)) {
+                cameraPosition = .camera(cam)
+            }
+        } else {
+            cameraPosition = .camera(cam)
+        }
+    }
+
+    private func fitRoutePreview(animated: Bool) {
+        let coords: [GeoCoordinate]
+        if let samples = appState.activePackage?.samples, samples.count >= 2 {
+            coords = samples.map { GeoCoordinate(latitude: $0.latitude, longitude: $0.longitude) }
+        } else if let pts = appState.selectedCandidate?.points, pts.count >= 2 {
+            coords = pts.map(\.coordinate)
+        } else {
+            return
+        }
+        guard let region = boundingRegion(for: coords, paddingFactor: 1.55, southShiftRatio: 0.16) else { return }
+        if animated {
+            withAnimation(.easeInOut(duration: 0.45)) {
+                cameraPosition = .region(region)
+            }
+        } else {
+            cameraPosition = .region(region)
+        }
+    }
+
+    private func updateDrivingCamera(animated: Bool) {
+        guard let car = activeCarCoordinate else { return }
+        if is3DMode {
+            let speedKmh = appState.currentSpeedMPS * 3.6
+            let lookaheadMeters = min(80.0, max(28.0, 28.0 + speedKmh * 0.45))
+            let headingRad = appState.currentHeadingDegrees * .pi / 180.0
+            let proj = LocalENUProjection(origin: car)
+            let lookaheadGeo = proj.toGeodetic(ENUCoordinate(
+                east: sin(headingRad) * lookaheadMeters,
+                north: cos(headingRad) * lookaheadMeters,
+                up: 0.0
+            ))
+            let distance = min(460.0, max(220.0, 220.0 + speedKmh * 2.2))
+            let cam = MapCamera(
+                centerCoordinate: CLLocationCoordinate2D(latitude: lookaheadGeo.latitude, longitude: lookaheadGeo.longitude),
+                distance: distance,
+                heading: appState.currentHeadingDegrees,
+                pitch: 58.0
+            )
+            if animated {
+                withAnimation(.linear(duration: 0.22)) {
+                    cameraPosition = .camera(cam)
+                }
+            } else {
+                cameraPosition = .camera(cam)
+            }
+        } else {
+            // 2D North-Up overview of remaining route
+            if let samples = appState.activePackage?.samples, !samples.isEmpty {
+                let remaining = samples.filter { $0.s >= max(0.0, appState.currentDistanceS - 50.0) }
+                let coords = (remaining.count >= 2 ? remaining : samples).map {
+                    GeoCoordinate(latitude: $0.latitude, longitude: $0.longitude)
+                }
+                if let region = boundingRegion(for: coords, paddingFactor: 1.45, southShiftRatio: 0.04) {
+                    if animated {
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            cameraPosition = .region(region)
+                        }
+                    } else {
+                        cameraPosition = .region(region)
+                    }
+                }
+            } else {
+                centerOnUser(animated: animated)
+            }
+        }
+    }
+
+    private func boundingRegion(
+        for coords: [GeoCoordinate],
+        paddingFactor: Double,
+        southShiftRatio: Double
+    ) -> MKCoordinateRegion? {
+        guard let first = coords.first else { return nil }
+        var minLat = first.latitude
+        var maxLat = first.latitude
+        var minLon = first.longitude
+        var maxLon = first.longitude
+        for c in coords {
+            minLat = min(minLat, c.latitude)
+            maxLat = max(maxLat, c.latitude)
+            minLon = min(minLon, c.longitude)
+            maxLon = max(maxLon, c.longitude)
+        }
+        let latSpan = max(0.008, (maxLat - minLat) * paddingFactor)
+        let lonSpan = max(0.008, (maxLon - minLon) * paddingFactor)
+        let centerLat = (minLat + maxLat) * 0.5 - latSpan * southShiftRatio
+        let centerLon = (minLon + maxLon) * 0.5
+        return MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
+            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan)
+        )
+    }
+
+    // MARK: - Phase 1: Idle Waze Map Overlays
+
+    private var idleTopStrip: some View {
+        HStack(spacing: 8) {
+            gpsStatusBadge
+            Spacer()
+            muteCircleButton(identifier: "audioToggleButton")
+            settingsCircleButton
+        }
+    }
+
+    private var idleBottomSection: some View {
+        VStack(spacing: 10) {
+            // Speedometer & Recenter row above bottom search card
+            HStack(alignment: .bottom) {
+                speedometerBubble
+                Spacer()
+                if !isFollowingUser {
+                    recenterCapsuleButton
+                }
+            }
+
+            // Clean Waze-style bottom search card
+            VStack(spacing: 10) {
+                Button {
+                    appState.showDestinationSearchSheet = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.headline.bold())
+                            .foregroundStyle(.cyan)
+                        Text("Où allez-vous ?")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
+                }
+                .accessibilityIdentifier("whereToButton")
+
+                HStack(spacing: 8) {
+                    Button {
+                        appState.preferSmallRoads.toggle()
+                    } label: {
+                        Label("Petites routes", systemImage: "road.lanes.curved.right")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(
+                                appState.preferSmallRoads ? Color.cyan.opacity(0.24) : Color.white.opacity(0.08),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().stroke(appState.preferSmallRoads ? Color.cyan : Color.white.opacity(0.18), lineWidth: 1.2)
+                            )
+                            .foregroundStyle(appState.preferSmallRoads ? .cyan : .secondary)
+                    }
+                    .accessibilityIdentifier("smallRoadsPill")
+
+                    Spacer()
+
+                    Text(appState.preferSmallRoads ? "Routes sinueuses privilégiées" : "Trajet le plus rapide")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(12)
+            .background(.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 22))
+            .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.16), lineWidth: 1))
+            .shadow(color: .black.opacity(0.55), radius: 12)
+        }
+    }
+
+    // MARK: - Phase 2: Map Crosshair Destination Picker
+
+    private var mapPickerCrosshair: some View {
+        VStack(spacing: 0) {
+            Image(systemName: "mappin.circle.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(.white, .red)
+                .shadow(color: .black.opacity(0.65), radius: 6)
+            Circle()
+                .fill(.black.opacity(0.45))
+                .frame(width: 8, height: 4)
+        }
+        .offset(y: -18)
+        .allowsHitTesting(false)
+    }
+
+    private var pickerTopStrip: some View {
+        HStack {
+            Image(systemName: "hand.draw.fill")
+                .foregroundStyle(.cyan)
+            Text("Déplacez la carte pour placer la destination")
+                .font(.subheadline.bold())
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.black.opacity(0.88), in: Capsule())
+        .overlay(Capsule().stroke(.cyan.opacity(0.6), lineWidth: 1))
+    }
+
+    private var pickerBottomCard: some View {
+        HStack(spacing: 10) {
+            Button {
+                appState.navigationPhase = .idle
+            } label: {
+                Text("Annuler")
+                    .font(.subheadline.bold())
+                    .lineLimit(1)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+            }
+            .buttonStyle(.bordered)
+            .tint(.gray)
+            .accessibilityIdentifier("cancelPickOnMapButton")
+
+            Button {
+                let target = mapCenterCoordinate ?? activeCarCoordinate ?? GeoCoordinate(latitude: 43.9775, longitude: 7.3917)
+                let stop = RoutePlanStop(
+                    label: String(format: "Point carte (%.4f, %.4f)", target.latitude, target.longitude),
+                    coordinate: target
+                )
+                Task { await appState.planRoute(to: stop) }
+            } label: {
+                Label("Valider ce point", systemImage: "checkmark.circle.fill")
+                    .font(.headline.bold())
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.cyan)
+            .accessibilityIdentifier("confirmPickOnMapButton")
+        }
+        .padding(12)
+        .background(.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.16), lineWidth: 1))
+    }
+
+    // MARK: - Phase 3: Route Preview Overlays
+
+    private var previewTopStrip: some View {
+        HStack(spacing: 8) {
+            Button {
+                appState.cancelRoutePreview()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.callout.bold())
+                    .foregroundStyle(.white)
+                    .padding(10)
+                    .background(.black.opacity(0.86), in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 1))
+            }
+            .accessibilityIdentifier("closePreviewButton")
+
+            HStack(spacing: 6) {
+                Image(systemName: "flag.checkered")
+                    .font(.caption.bold())
+                    .foregroundStyle(.red)
+                Text(appState.destinationStop?.label ?? "Itinéraire")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.black.opacity(0.86), in: Capsule())
+
+            Spacer(minLength: 4)
+
+            Button {
+                appState.preferSmallRoads.toggle()
+                Task { await appState.recalculateCurrentRouteIfPreviewing() }
+            } label: {
+                Label("Petites routes", systemImage: "road.lanes.curved.right")
+                    .font(.caption2.bold())
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        appState.preferSmallRoads ? Color.cyan.opacity(0.32) : Color.black.opacity(0.82),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().stroke(appState.preferSmallRoads ? Color.cyan : Color.white.opacity(0.22), lineWidth: 1)
+                    )
+                    .foregroundStyle(appState.preferSmallRoads ? .cyan : .white)
+            }
+            .accessibilityIdentifier("previewSmallRoadsButton")
+        }
+    }
+
+    private var previewBottomCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if appState.isPlanningRoute {
+                HStack(spacing: 10) {
+                    ProgressView().tint(.cyan)
+                    Text("Calcul du meilleur itinéraire...")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                    Spacer()
+                }
+                .padding(.vertical, 8)
+            } else {
+                // Candidate pills if multiple options returned
+                if appState.plannedCandidates.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(appState.plannedCandidates) { cand in
+                                let selected = cand.id == appState.selectedCandidate?.id
+                                Button {
+                                    appState.selectCandidate(id: cand.id)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(cand.label)
+                                            .font(.caption.bold())
+                                            .lineLimit(1)
+                                            .foregroundStyle(selected ? .black : .white)
+                                        Text("\(formatDuration(cand.durationSeconds)) • \(formatDistance(cand.distanceMeters)) • \(Int(cand.sinuosityDegPerKm))°/km")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .lineLimit(1)
+                                            .foregroundStyle(selected ? .black.opacity(0.8) : .secondary)
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(selected ? Color.cyan : Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Selected Route Summary Metrics
+                if let cand = appState.selectedCandidate {
+                    let cornerCount = appState.activePackage?.paceNotes.count ?? 0
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(formatDuration(cand.durationSeconds))
+                            .font(.title2.weight(.black))
+                            .foregroundStyle(.green)
+                        Text(formatDistance(cand.distanceMeters))
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.white)
+                        Text("• \(cornerCount) virages")
+                            .font(.caption.bold())
+                            .foregroundStyle(.cyan)
+                        Spacer()
+                        Text("\(Int(cand.sinuosityDegPerKm))°/km")
+                            .font(.caption.bold().monospacedDigit())
+                            .foregroundStyle(.yellow)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(.yellow.opacity(0.16), in: Capsule())
+                    }
+                }
+
+                // Single-line Actions: "Y aller" (Live GPS) & "Simuler" (Dry-Run)
+                HStack(spacing: 10) {
+                    Button {
+                        appState.startNavigation(simulated: false)
+                    } label: {
+                        Label("Y aller", systemImage: "location.north.fill")
+                            .font(.headline.bold())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .disabled(appState.activePackage == nil)
+                    .accessibilityIdentifier("startLiveNavButton")
+
+                    Button {
+                        appState.startNavigation(simulated: true)
+                    } label: {
+                        Label("Simuler", systemImage: "play.fill")
+                            .font(.headline.bold())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.cyan)
+                    .disabled(appState.activePackage == nil)
+                    .accessibilityIdentifier("startSimNavButton")
+                }
+            }
+        }
+        .padding(14)
+        .background(.black.opacity(0.90), in: RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.18), lineWidth: 1))
+        .shadow(color: .black.opacity(0.6), radius: 12)
+    }
+
+    // MARK: - Phase 4: Active 3D Navigation & Co-Driver Calls
+
+    private var navigatingTopGuidanceStack: some View {
+        VStack(spacing: 6) {
+            // Mini top strip: Mode/GPS pill + Mute + Settings
+            HStack(spacing: 8) {
+                if appState.isSimulatedDrive {
+                    Button {
+                        appState.toggleSimulationSpeed()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle().fill(.yellow).frame(width: 7, height: 7)
+                            Text("SIMULATION \(Int(appState.simulationSpeedMultiplier))x")
+                                .font(.caption2.bold().monospacedDigit())
+                                .foregroundStyle(.yellow)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.black.opacity(0.84), in: Capsule())
+                        .overlay(Capsule().stroke(.yellow.opacity(0.5), lineWidth: 1))
+                    }
+                } else {
+                    gpsStatusBadge
+                }
+
+                Spacer()
+                muteCircleButton(identifier: "navAudioToggleButton")
+                settingsCircleButton
+            }
+
+            // Primary Rally Next-Call Card
+            if let note = appState.upcomingPaceNote {
+                topPaceNoteCard(note)
+            } else {
+                HStack(spacing: 10) {
+                    Image(systemName: "waveform.path.ecg")
+                        .foregroundStyle(.cyan)
+                    Text("Route droite — écoute du copilote")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(12)
+                .background(.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.2), lineWidth: 1))
+            }
+
+            // Turn-by-turn GPS instruction strip
+            if let navStep = appState.upcomingNavigationStep {
+                turnByTurnGPSStrip(navStep)
+            }
+
+            // Next corner preview ("ENSUITE")
+            if let nextNote = appState.nextPaceNotePreview {
+                ensuiteNextCornerStrip(nextNote)
+            }
+        }
+    }
+
+    private var navigatingFloatingControls: some View {
+        HStack(alignment: .bottom) {
+            speedometerBubble
+            Spacer()
+            VStack(spacing: 8) {
+                if !isFollowingUser {
+                    recenterCapsuleButton
+                }
+                Button {
+                    is3DMode.toggle()
+                    isFollowingUser = true
+                    updateDrivingCamera(animated: true)
+                } label: {
+                    Text(is3DMode ? "2D" : "3D")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .background(.black.opacity(0.84), in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.28), lineWidth: 1.2))
+                }
+                .accessibilityIdentifier("toggle2D3DButton")
+                .accessibilityLabel(is3DMode ? "Vue 2D" : "Vue 3D")
+            }
+        }
+    }
+
+    private var navigatingBottomTripBar: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(formatDuration(appState.remainingDurationSeconds))
+                        .font(.title3.weight(.black))
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                    Text(formatDistance(appState.remainingDistanceMeters))
+                        .font(.subheadline.bold().monospacedDigit())
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+                if let eta = appState.estimatedArrivalDate {
+                    Text("Arrivée \(formatTime(eta))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                appState.stopNavigation()
+            } label: {
+                Label("Arrêter", systemImage: "stop.fill")
+                    .font(.subheadline.bold())
+                    .lineLimit(1)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .accessibilityIdentifier("stopNavButton")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(.black.opacity(0.90), in: RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.18), lineWidth: 1))
+        .shadow(color: .black.opacity(0.6), radius: 10)
+    }
+
+    // MARK: - Shared HUD Components
+
+    private var speedometerBubble: some View {
+        let kmh = Int((appState.currentSpeedMPS * 3.6).rounded())
+        return VStack(spacing: -2) {
+            Text("\(kmh)")
+                .font(.system(size: 24, weight: .black, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+            Text("km/h")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.secondary)
+        }
+        .frame(width: 62, height: 62)
+        .background(.black.opacity(0.88), in: Circle())
+        .overlay(Circle().stroke(appState.isNavigating ? Color.cyan : Color.white.opacity(0.28), lineWidth: 2))
+        .shadow(color: .black.opacity(0.55), radius: 6)
+    }
+
+    private var recenterCapsuleButton: some View {
+        Button {
+            isFollowingUser = true
+            if appState.navigationPhase == .navigating {
+                updateDrivingCamera(animated: true)
+            } else {
+                centerOnUser(animated: true)
+            }
+        } label: {
+            Label("Recentrer", systemImage: "location.north.fill")
+                .font(.caption.bold())
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(.black.opacity(0.88), in: Capsule())
+                .overlay(Capsule().stroke(.cyan, lineWidth: 1.5))
+                .foregroundStyle(.cyan)
+        }
+        .accessibilityIdentifier("recenterButton")
+    }
+
+    private func muteCircleButton(identifier: String) -> some View {
+        Button {
+            appState.toggleMute()
+        } label: {
+            Image(systemName: appState.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                .font(.callout.bold())
+                .foregroundStyle(appState.isMuted ? .orange : .white)
+                .frame(width: 38, height: 38)
+                .background(.black.opacity(0.84), in: Circle())
+                .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 1))
+        }
+        .accessibilityIdentifier(identifier)
+        .accessibilityLabel(appState.isMuted ? "Activer le son" : "Couper le son")
+    }
+
+    private var settingsCircleButton: some View {
+        Button {
+            appState.showSettingsSheet = true
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .font(.callout.bold())
+                .foregroundStyle(.white)
+                .frame(width: 38, height: 38)
+                .background(.black.opacity(0.84), in: Circle())
+                .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 1))
+        }
+        .accessibilityIdentifier("settingsButton")
+        .accessibilityLabel("Réglages")
+    }
+
+    private var gpsStatusBadge: some View {
+        let accText = appState.currentGPSAccuracyMeters.map { "GPS ±\(Int($0.rounded()))m" } ?? "GPS"
+        let (label, color): (String, Color) = switch appState.trackingHealth {
+        case .nominal: (accText, .green)
+        case .degradedAccuracy: (accText, .yellow)
+        case .deadReckoning: ("TUNNEL", .orange)
+        case .lost: ("PERDU", .red)
+        }
+        return HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label)
+                .font(.caption2.bold().monospacedDigit())
+                .foregroundStyle(color)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.84), in: Capsule())
+        .overlay(Capsule().stroke(color.opacity(0.45), lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private var errorAndPermissionBanners: some View {
+        if appState.isReducedGPSAccuracy && !appState.isSimulatedDrive {
+            Button {
+                appState.sensorManager.requestFullAccuracyIfNeeded()
+            } label: {
+                HStack {
+                    Image(systemName: "location.slash.fill")
+                    Text("GPS en précision réduite — Touche pour la Position Exacte")
+                        .font(.caption.bold())
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .foregroundStyle(.black)
+                .padding(9)
+                .background(.orange, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+
+        if appState.locationPermissionDenied && !appState.isSimulatedDrive {
+            Text("Autorisation GPS refusée — active Localisation dans Réglages iOS > RallyCopilot.")
+                .font(.caption.bold())
+                .foregroundStyle(.black)
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange, in: RoundedRectangle(cornerRadius: 12))
+        }
+
+        if let err = appState.lastErrorMessage {
+            Text(err)
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.red.opacity(0.86), in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private func topPaceNoteCard(_ note: PaceNote) -> some View {
+        let accent = RallyTheme.color(for: note.severity)
+        let dist = Int((appState.distanceToUpcomingNote ?? 0.0).rounded())
+        let displayPhrase = (appState.activeSpokenBanner != nil && appState.isNavigating)
+            ? appState.activeSpokenBanner!.text
+            : note.spokenText
+
+        return VStack(spacing: 6) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: RallyTheme.arrowSystemName(direction: note.direction, severity: note.severity))
+                    .font(.system(size: 42, weight: .black))
+                    .foregroundStyle(accent)
+                    .frame(width: 48)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(note.direction == .left ? "GAUCHE" : "DROITE")
+                            .font(.headline.weight(.black))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text(note.severity == .hairpin ? "ÉPINGLE" : note.notationValue)
+                            .font(.system(size: note.severity == .hairpin ? 22 : 30, weight: .black, design: .rounded))
+                            .foregroundStyle(accent)
+                            .lineLimit(1)
+                    }
+                    Text(displayPhrase)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.95))
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 4)
+
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text("\(dist) m")
+                        .font(.system(size: 24, weight: .heavy, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if note.brakingLevel == .hardBrake || note.brakingLevel == .brake {
+                        Text(note.brakingLevel == .hardBrake ? "GROS FREIN" : "FREIN")
+                            .font(.system(size: 10, weight: .black))
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(note.brakingLevel == .hardBrake ? .red : .orange, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                }
+            }
+
+            ProgressView(value: min(1.0, max(0.0, 1.0 - (appState.distanceToUpcomingNote ?? 0.0) / 200.0)))
+                .tint(accent)
+
+            if !note.modifiers.isEmpty || !note.blindFlags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(Array(note.modifiers.enumerated()), id: \.offset) { _, mod in
+                            Text(RallyTheme.modifierLabelFR(mod))
+                                .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(accent.opacity(0.24), in: Capsule())
+                                .foregroundStyle(accent)
+                        }
+                        if !note.blindFlags.isEmpty {
+                            Text("AVEUGLE")
+                                .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(.purple.opacity(0.40), in: Capsule())
+                                .foregroundStyle(.purple)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.black.opacity(0.90), in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(accent, lineWidth: 2))
+        .shadow(color: .black.opacity(0.65), radius: 10)
+    }
+
+    private func turnByTurnGPSStrip(_ step: NavigationStep) -> some View {
+        let dist = Int((appState.distanceToUpcomingNavStep ?? 0.0).rounded())
+        let distText = dist >= 1000
+            ? String(format: "%.1f km", Double(dist) / 1000.0)
+            : "\(dist) m"
+
+        return HStack(spacing: 10) {
+            Image(systemName: RallyTheme.navigationIconName(for: step.maneuver))
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .frame(width: 26, height: 26)
+                .background(.blue, in: RoundedRectangle(cornerRadius: 7))
+
+            Text(step.instructionText)
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .lineLimit(1)
+
+            Spacer()
+
+            Text(distText)
+                .font(.caption.bold().monospacedDigit())
+                .foregroundStyle(.cyan)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.blue.opacity(0.70), lineWidth: 1))
+    }
+
+    private func ensuiteNextCornerStrip(_ nextNote: PaceNote) -> some View {
+        HStack(spacing: 8) {
+            Text("ENSUITE")
+                .font(.system(size: 10, weight: .black))
+                .foregroundStyle(.secondary)
+            Image(systemName: RallyTheme.arrowSystemName(direction: nextNote.direction, severity: nextNote.severity))
+                .font(.caption.bold())
+                .foregroundStyle(RallyTheme.color(for: nextNote.severity))
+            Text(nextNote.spokenText)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(1)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(.black.opacity(0.78), in: Capsule())
+    }
+
+    // MARK: - Formatting Helpers
+
+    private func cornerCoordinates(for note: PaceNote, in samples: [RoadSample]) -> [CLLocationCoordinate2D] {
+        samples
+            .filter { $0.s >= note.distanceStart && $0.s <= note.distanceEnd }
+            .map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+    }
+
+    private func formatDuration(_ seconds: Double) -> String {
+        let mins = Int((seconds / 60.0).rounded())
+        if mins >= 60 {
+            return "\(mins / 60)h \(String(format: "%02d", mins % 60))"
+        }
+        return "\(max(1, mins)) min"
+    }
+
+    private func formatDistance(_ meters: Double) -> String {
+        if meters >= 1000 {
+            return String(format: "%.1f km", meters / 1000.0)
+        }
+        return "\(Int(meters.rounded())) m"
+    }
+
+    private func formatTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+}

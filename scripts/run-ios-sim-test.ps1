@@ -38,8 +38,28 @@ if ($TriggerDispatch) {
 }
 
 Write-Host "[2/4] Recherche du dernier run GitHub Actions sur $Repo..." -ForegroundColor Cyan
-$runJson = & $ghCmd run list -R $Repo --limit 1 --json databaseId,status,conclusion,headSha,displayTitle
-$run = ($runJson | ConvertFrom-Json)[0]
+$run = $null
+if (-not $TriggerDispatch) {
+    $localSha = (git -C $repoRoot rev-parse HEAD 2>$null).Trim()
+    if ($localSha) {
+        $deadline = (Get-Date).AddSeconds(45)
+        while ((Get-Date) -lt $deadline) {
+            $runsJson = & $ghCmd run list -R $Repo --limit 5 --json databaseId,status,conclusion,headSha,displayTitle
+            $runs = $runsJson | ConvertFrom-Json
+            $matched = $runs | Where-Object { $_.headSha -eq $localSha } | Select-Object -First 1
+            if ($matched) {
+                $run = $matched
+                break
+            }
+            Write-Host "    Attente du déclenchement du workflow pour le commit $($localSha.Substring(0, 7))..." -ForegroundColor DarkGray
+            Start-Sleep -Seconds 3
+        }
+    }
+}
+if (-not $run) {
+    $runJson = & $ghCmd run list -R $Repo --limit 1 --json databaseId,status,conclusion,headSha,displayTitle
+    $run = ($runJson | ConvertFrom-Json)[0]
+}
 if (-not $run) {
     throw "Aucun workflow trouvé sur $Repo."
 }

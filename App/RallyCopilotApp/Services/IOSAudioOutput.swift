@@ -30,6 +30,15 @@ public final class IOSAudioOutput: CoDriverSpeechOutput {
             UserDefaults.standard.set(baseSpeechRate, forKey: "rally.speechRate")
         }
     }
+    /// Mutes/unmutes live co-driver voice output (persisted).
+    public var isMuted: Bool = UserDefaults.standard.bool(forKey: "rally.audioMuted") {
+        didSet {
+            UserDefaults.standard.set(isMuted, forKey: "rally.audioMuted")
+            if isMuted && synthesizer.isSpeaking {
+                synthesizer.stopSpeaking(at: .immediate)
+            }
+        }
+    }
     public var languageCode: String = "fr-FR"
 
     public init() {
@@ -96,6 +105,7 @@ public final class IOSAudioOutput: CoDriverSpeechOutput {
     }
 
     public func speak(_ announcement: SpokenAnnouncement, interruptCurrent: Bool) async {
+        guard !isMuted else { return }
         configureAudioSession()
         if interruptCurrent && synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)

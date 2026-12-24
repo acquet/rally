@@ -1,9 +1,9 @@
 import Foundation
 import XCTest
 
-/// Automated iOS Simulator UI & Car-Drive Simulation Test Suite.
-/// Navigates through every screen of RallyCopilot, drives a simulated rally stage in 3D Map mode,
-/// verifies zero crashes/freezes, and exports PNG screenshots for automated visual AI inspection.
+/// Automated iOS Simulator UI & Car-Drive Simulation Test Suite for the Waze-like RallyCopilot skeleton.
+/// Verifies idle live map, destination search sheet, route calculation & preview,
+/// live 3D heading-up simulated drive with rally calls, 2D overview toggle, clean stop, and Settings/Voice sheet.
 final class RallyCopilotUITests: XCTestCase {
     @MainActor
     func testFullAppJourneyAndSimulatedCarDrive() throws {
@@ -20,91 +20,64 @@ final class RallyCopilotUITests: XCTestCase {
         app.launchArguments = ["-UITestMode"]
         app.launch()
 
-        // 1. Safety Disclaimer Sheet (first launch)
-        let acceptButton = app.buttons["J'ai compris — Continuer"]
-        if acceptButton.waitForExistence(timeout: 5.0) {
-            captureScreenshot(named: "01_safety_disclaimer", outputDir: screenshotOutputDir)
-            acceptButton.tap()
-        }
-
-        // Dismiss iOS system location permission alert if presented
         dismissSystemAlertsIfPresent()
 
-        // 2. Projects Tab (verify demo Col de Turini project loaded)
-        let projectsTab = app.tabBars.buttons["Projets"]
-        XCTAssertTrue(projectsTab.waitForExistence(timeout: 8.0), "TabBar 'Projets' must exist")
-        projectsTab.tap()
-        sleep(1)
-        captureScreenshot(named: "02_projects", outputDir: screenshotOutputDir)
-
-        // 3. GPS / Route Planner Tab (Départ / Détours / Arrivée / Petites Routes)
-        let gpsTab = app.tabBars.buttons["GPS / Trajet"]
-        XCTAssertTrue(gpsTab.waitForExistence(timeout: 5.0), "TabBar 'GPS / Trajet' must exist")
-        gpsTab.tap()
-        sleep(1)
-        captureScreenshot(named: "03_gps_route_planner", outputDir: screenshotOutputDir)
-
-        // 4. Map & Custom Calls Tab
-        let mapTab = app.tabBars.buttons["Carte & Calls"]
-        XCTAssertTrue(mapTab.waitForExistence(timeout: 5.0), "TabBar 'Carte & Calls' must exist")
-        mapTab.tap()
+        // 1. Idle Waze Map (centered on Col de Turini, southern France)
+        let whereToButton = app.buttons["whereToButton"]
+        XCTAssertTrue(whereToButton.waitForExistence(timeout: 10.0), "Button 'whereToButton' (Où allez-vous ?) must exist")
         sleep(2)
-        captureScreenshot(named: "04_map_and_calls", outputDir: screenshotOutputDir)
+        captureScreenshot(named: "01_waze_map_idle", outputDir: screenshotOutputDir)
 
-        // 5. Live Driving Tab -> Start Simulated Car Drive on 3D Map!
-        let driveTab = app.tabBars.buttons["Conduite"]
-        XCTAssertTrue(driveTab.waitForExistence(timeout: 5.0), "TabBar 'Conduite' must exist")
-        driveTab.tap()
+        // 2. Destination Search Sheet
+        whereToButton.tap()
+        let searchField = app.textFields["destinationSearchField"]
+        let sospelButton = app.buttons["quickDestSospelButton"]
+        XCTAssertTrue(sospelButton.waitForExistence(timeout: 6.0) || searchField.exists, "Destination search sheet must appear")
+        sleep(1)
+        captureScreenshot(named: "02_destination_search", outputDir: screenshotOutputDir)
+
+        // 3. Calculate Route (Col de Turini -> Sospel) & Route Preview
+        sospelButton.tap()
+        let startSimButton = app.buttons["startSimNavButton"]
+        XCTAssertTrue(startSimButton.waitForExistence(timeout: 18.0), "Route preview 'Simuler' button must appear")
+        // Wait for route preview polyline & tiles to settle
         sleep(2)
-        captureScreenshot(named: "05_drive_ready", outputDir: screenshotOutputDir)
+        captureScreenshot(named: "03_route_preview", outputDir: screenshotOutputDir)
 
-        // Tap "DÉMARRER LE COPILOTE" to start the simulated car moving along Col de Turini
-        let startButton = app.buttons["DÉMARRER LE COPILOTE"]
-        XCTAssertTrue(startButton.waitForExistence(timeout: 5.0), "Start Co-Driver button must exist")
-        startButton.tap()
+        // 4. Start Simulated Car Drive in 3D Heading-Up Mode
+        startSimButton.tap()
         dismissSystemAlertsIfPresent()
-
-        // Let the simulated car drive for 4 seconds into the first corner sequence
         sleep(4)
-        captureScreenshot(named: "06_drive_3d_car_moving_1", outputDir: screenshotOutputDir)
+        captureScreenshot(named: "04_nav_3d_driving_1", outputDir: screenshotOutputDir)
 
-        // Let the car continue another 5 seconds deeper into the stage
+        // Let the car continue deeper into the corner sequence
         sleep(5)
-        captureScreenshot(named: "07_drive_3d_car_moving_2", outputDir: screenshotOutputDir)
+        captureScreenshot(named: "05_nav_3d_driving_2", outputDir: screenshotOutputDir)
 
-        // Toggle to Pure OLED HUD mode to verify both driving layouts
-        let toggleHUDButton = app.buttons["Vue HUD OLED"]
-        if toggleHUDButton.exists {
-            toggleHUDButton.tap()
-            sleep(1)
-            captureScreenshot(named: "08_drive_oled_hud", outputDir: screenshotOutputDir)
+        // 5. Toggle 2D Overview Mode
+        let toggle2D3D = app.buttons["toggle2D3DButton"]
+        if toggle2D3D.waitForExistence(timeout: 3.0) {
+            toggle2D3D.tap()
+            sleep(2)
+            captureScreenshot(named: "06_nav_2d_overview", outputDir: screenshotOutputDir)
         }
 
-        // Stop the co-driver cleanly
-        let stopButton = app.buttons["ARRÊTER LE COPILOTE"]
-        if stopButton.waitForExistence(timeout: 3.0) {
-            stopButton.tap()
-            sleep(1)
-        }
+        // 6. Stop Navigation & return cleanly to Idle Waze Map
+        let stopButton = app.buttons["stopNavButton"]
+        XCTAssertTrue(stopButton.waitForExistence(timeout: 3.0), "Stop navigation button must exist")
+        stopButton.tap()
+        XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0), "Must return to idle map with 'whereToButton'")
 
-        // 6. Briefing & Telemetry Tab (Speed/Altitude Charts + Editable PaceNotes)
-        let briefingTab = app.tabBars.buttons["Briefing"]
-        XCTAssertTrue(briefingTab.waitForExistence(timeout: 5.0), "TabBar 'Briefing' must exist")
-        briefingTab.tap()
+        // 7. Settings & Natural French Voice Sheet
+        let settingsButton = app.buttons["settingsButton"]
+        XCTAssertTrue(settingsButton.waitForExistence(timeout: 4.0), "Settings button must exist")
+        settingsButton.tap()
         sleep(1)
-        captureScreenshot(named: "09_briefing_charts", outputDir: screenshotOutputDir)
+        captureScreenshot(named: "07_settings_voice", outputDir: screenshotOutputDir)
 
-        // 7. Settings & Natural French Voice Sheet (via top-right toolbar button)
-        let settingsButton = app.navigationBars.buttons.element(boundBy: app.navigationBars.buttons.count - 1)
-        if settingsButton.exists {
-            settingsButton.tap()
-            sleep(1)
-            captureScreenshot(named: "10_settings_voice", outputDir: screenshotOutputDir)
-
-            let closeBtn = app.buttons["Fermer"]
-            if closeBtn.exists {
-                closeBtn.tap()
-            }
+        let closeBtn = app.buttons["Fermer"]
+        if closeBtn.exists {
+            closeBtn.tap()
         }
     }
 

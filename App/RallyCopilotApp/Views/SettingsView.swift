@@ -136,6 +136,17 @@ struct SettingsView: View {
                         Task { await appState.recompileActivePackageWithCurrentSettings() }
                     }
                 }
+
+                Section {
+                    Label {
+                        Text("Les calls vocaux sont une aide indicative à la lecture de route. Ils ne remplacent jamais votre visibilité réelle ni le strict respect du Code de la route.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } icon: {
+                        Image(systemName: "shield.lefthalf.filled.trianglebadge.exclamationmark")
+                            .foregroundStyle(.yellow)
+                    }
+                }
             }
             .navigationTitle("Réglages & Voix")
             .navigationBarTitleDisplayMode(.inline)

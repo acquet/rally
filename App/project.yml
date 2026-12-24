@@ -26,6 +26,10 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: RallyCopilotApp
+        excludes:
+          - Resources/**
+      - path: RallyCopilotApp/Resources
+        buildPhase: resources
     dependencies:
       - package: RallyKit
         product: CoreGeo
