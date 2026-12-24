@@ -277,9 +277,30 @@ struct WazeNavigationView: View {
             mapCameraHeading = context.camera.heading
         }
         .onChange(of: cameraPosition) { _, newPos in
-            if newPos.positionedByUser && isFollowingUser && appState.navigationPhase != .previewingRoute {
-                isFollowingUser = false
+            if newPos.positionedByUser {
+                detachFromUserGesture()
             }
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 6).onChanged { _ in
+                detachFromUserGesture()
+            }
+        )
+        .simultaneousGesture(
+            MagnifyGesture().onChanged { _ in
+                detachFromUserGesture()
+            }
+        )
+        .simultaneousGesture(
+            RotateGesture().onChanged { _ in
+                detachFromUserGesture()
+            }
+        )
+    }
+
+    private func detachFromUserGesture() {
+        if isFollowingUser && appState.navigationPhase != .previewingRoute && appState.navigationPhase != .pickingOnMap {
+            isFollowingUser = false
         }
     }
 

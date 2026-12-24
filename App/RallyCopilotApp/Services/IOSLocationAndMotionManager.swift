@@ -65,6 +65,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     private var latestRawUserAccel = Vector3D.zero
     private var smoothedUserAccel = Vector3D.zero
     private var latestCompassHeadingDegrees: Double?
+    private var hasLockedDrivingCourse = false
     private var trackingStartedAt: Date?
     private var lastValidGPSTimestamp: Date?
     private var isRunning = false
@@ -228,6 +229,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
 
     public func recalibrateMount() {
         calibrator.reset()
+        hasLockedDrivingCourse = false
         calibrationStatus = calibrator.status
     }
 
@@ -274,7 +276,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
             calibrationStatus = calibrator.status
             let now = Date()
             if var fused = ekf.latencyCompensatedState(at: now, maxLeadSeconds: 0.40) ?? ekf.currentState(at: sample.timestamp) {
-                if fused.speedMPS < 2.0, let compass = latestCompassHeadingDegrees {
+                if !hasLockedDrivingCourse, fused.speedMPS < 2.0, let compass = latestCompassHeadingDegrees {
                     fused.headingDegrees = compass
                 }
                 latestState = fused
@@ -311,7 +313,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.latestCompassHeadingDegrees = heading
-            if var state = self.latestState, state.speedMPS < 2.0 {
+            if !self.hasLockedDrivingCourse, var state = self.latestState, state.speedMPS < 2.0 {
                 state.headingDegrees = heading
                 self.latestState = state
                 self.onStateUpdate?(state, self.calibrationStatus)
@@ -385,10 +387,13 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
                 imuUserAccelMPS2: smoothedUserAccel
             )
         }
+        if fix.isCourseValid && fix.speedMPS >= 2.5 {
+            hasLockedDrivingCourse = true
+        }
         ekf.update(gps: fix)
         calibrationStatus = calibrator.status
         if var fused = ekf.latencyCompensatedState(at: now, maxLeadSeconds: 0.40) ?? ekf.currentState(at: fix.timestamp) {
-            if fused.speedMPS < 2.0, let compass = latestCompassHeadingDegrees {
+            if !hasLockedDrivingCourse, fused.speedMPS < 2.0, let compass = latestCompassHeadingDegrees {
                 fused.headingDegrees = compass
             }
             latestState = fused
