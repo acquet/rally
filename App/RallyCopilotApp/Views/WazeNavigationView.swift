@@ -335,6 +335,7 @@ struct WazeNavigationView: View {
             }
         }
         .mapStyle(resolvedMapStyle)
+        .mapControls { }
         .onMapCameraChange(frequency: .continuous) { context in
             let c = context.region.center
             mapCenterCoordinate = GeoCoordinate(latitude: c.latitude, longitude: c.longitude)
@@ -1623,15 +1624,17 @@ struct WazeNavigationView: View {
                     .frame(width: 48)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text(note.direction == .left ? "GAUCHE" : "DROITE")
                             .font(.headline.weight(.black))
                             .foregroundStyle(.white)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                         Text(note.severity == .hairpin ? "ÉPINGLE" : note.notationValue)
-                            .font(.system(size: note.severity == .hairpin ? 22 : 30, weight: .black, design: .rounded))
+                            .font(.system(size: note.severity == .hairpin ? 18 : 28, weight: .black, design: .rounded))
                             .foregroundStyle(accent)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.68)
                     }
                     Text(displayPhrase)
                         .font(.caption.weight(.semibold))

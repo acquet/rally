@@ -23,6 +23,7 @@ struct ChronoSegmentsView: View {
                         } label: {
                             Label("Enregistrer", systemImage: "record.circle.fill")
                                 .font(.subheadline.bold())
+                                .foregroundStyle(.white)
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
@@ -36,8 +37,10 @@ struct ChronoSegmentsView: View {
                         } label: {
                             Label("Importer", systemImage: "square.and.arrow.down")
                                 .font(.subheadline.bold())
+                                .foregroundStyle(appState.hudConfig.accentTheme.color)
                                 .lineLimit(1)
-                                .padding(.horizontal, 14)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 12)
                                 .padding(.vertical, 10)
                         }
                         .buttonStyle(.bordered)
@@ -187,6 +190,7 @@ struct ChronoSegmentsView: View {
                 } label: {
                     Label("Refaire", systemImage: "stopwatch.fill")
                         .font(.caption.bold())
+                        .foregroundStyle(.white)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
@@ -199,8 +203,10 @@ struct ChronoSegmentsView: View {
                 } label: {
                     Label("Simuler", systemImage: "play.fill")
                         .font(.caption.bold())
+                        .foregroundStyle(accent)
                         .lineLimit(1)
-                        .padding(.horizontal, 12)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                 }
                 .buttonStyle(.bordered)
@@ -211,6 +217,7 @@ struct ChronoSegmentsView: View {
                     ShareLink(item: doc, preview: SharePreview(bundle.segment.name)) {
                         Image(systemName: "square.and.arrow.up")
                             .font(.caption.bold())
+                            .foregroundStyle(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
                     }

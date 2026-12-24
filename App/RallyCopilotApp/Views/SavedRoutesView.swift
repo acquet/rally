@@ -188,17 +188,18 @@ struct SavedRoutesView: View {
                 }
             }
 
-            // Action Buttons (Single-line compact)
+            // Action Buttons (Single-line compact, zero truncation)
             HStack(spacing: 6) {
                 Button {
                     Task { await appState.enrichSavedRoute(id: route.id) }
                 } label: {
                     Label(route.isEnrichedOffline ? "Actualiser" : "Enrichir", systemImage: "arrow.down.circle.fill")
                         .font(.caption.bold())
+                        .foregroundStyle(.orange)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
                 }
                 .buttonStyle(.bordered)
                 .tint(.orange)
@@ -209,9 +210,10 @@ struct SavedRoutesView: View {
                 } label: {
                     Label("Y aller", systemImage: "location.north.fill")
                         .font(.caption.bold())
+                        .foregroundStyle(.white)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
@@ -221,9 +223,11 @@ struct SavedRoutesView: View {
                 } label: {
                     Label("Simuler", systemImage: "play.fill")
                         .font(.caption.bold())
+                        .foregroundStyle(accent)
                         .lineLimit(1)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
                 }
                 .buttonStyle(.bordered)
                 .tint(accent)
