@@ -21,12 +21,15 @@ struct ChronoSegmentsView: View {
                         Button {
                             appState.startRecordingSegment()
                         } label: {
-                            Label("Enregistrer", systemImage: "record.circle.fill")
-                                .font(.subheadline.bold())
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
+                            HStack(spacing: 6) {
+                                Image(systemName: "record.circle.fill")
+                                Text("Enregistrer")
+                            }
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.red)
@@ -35,13 +38,15 @@ struct ChronoSegmentsView: View {
                         Button {
                             showImporter = true
                         } label: {
-                            Label("Importer", systemImage: "square.and.arrow.down")
-                                .font(.subheadline.bold())
-                                .foregroundStyle(appState.hudConfig.accentTheme.color)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
+                            HStack(spacing: 5) {
+                                Image(systemName: "square.and.arrow.down")
+                                Text("Importer")
+                            }
+                            .font(.subheadline.bold())
+                            .foregroundStyle(appState.hudConfig.accentTheme.color)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.vertical, 6)
                         }
                         .buttonStyle(.bordered)
                         .tint(appState.hudConfig.accentTheme.color)
@@ -188,12 +193,15 @@ struct ChronoSegmentsView: View {
                 Button {
                     appState.armSegment(id: bundle.id, openMap: true, simulate: false)
                 } label: {
-                    Label("Refaire", systemImage: "stopwatch.fill")
-                        .font(.caption.bold())
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                    HStack(spacing: 5) {
+                        Image(systemName: "stopwatch.fill")
+                        Text("Refaire")
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
@@ -201,13 +209,15 @@ struct ChronoSegmentsView: View {
                 Button {
                     appState.armSegment(id: bundle.id, openMap: true, simulate: true)
                 } label: {
-                    Label("Simuler", systemImage: "play.fill")
-                        .font(.caption.bold())
-                        .foregroundStyle(accent)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
+                    HStack(spacing: 4) {
+                        Image(systemName: "play.fill")
+                        Text("Simuler")
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.vertical, 4)
                 }
                 .buttonStyle(.bordered)
                 .tint(accent)
@@ -218,8 +228,8 @@ struct ChronoSegmentsView: View {
                         Image(systemName: "square.and.arrow.up")
                             .font(.caption.bold())
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
                     }
                     .buttonStyle(.bordered)
                     .tint(.white)

@@ -188,18 +188,20 @@ struct SavedRoutesView: View {
                 }
             }
 
-            // Action Buttons (Single-line compact, zero truncation)
+            // Action Buttons (Single-line compact, explicit HStack so SwiftUI List never collapses text)
             HStack(spacing: 6) {
                 Button {
                     Task { await appState.enrichSavedRoute(id: route.id) }
                 } label: {
-                    Label(route.isEnrichedOffline ? "Actualiser" : "Enrichir", systemImage: "arrow.down.circle.fill")
-                        .font(.caption.bold())
-                        .foregroundStyle(.orange)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 6)
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down.circle.fill")
+                        Text(route.isEnrichedOffline ? "Actualiser" : "Enrichir")
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.vertical, 4)
                 }
                 .buttonStyle(.bordered)
                 .tint(.orange)
@@ -208,12 +210,15 @@ struct SavedRoutesView: View {
                 Button {
                     appState.openSavedRouteForNavigation(id: route.id, simulate: false)
                 } label: {
-                    Label("Y aller", systemImage: "location.north.fill")
-                        .font(.caption.bold())
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                    HStack(spacing: 5) {
+                        Image(systemName: "location.north.fill")
+                        Text("Y aller")
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
@@ -221,13 +226,15 @@ struct SavedRoutesView: View {
                 Button {
                     appState.openSavedRouteForNavigation(id: route.id, simulate: true)
                 } label: {
-                    Label("Simuler", systemImage: "play.fill")
-                        .font(.caption.bold())
-                        .foregroundStyle(accent)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 6)
+                    HStack(spacing: 4) {
+                        Image(systemName: "play.fill")
+                        Text("Simuler")
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.vertical, 4)
                 }
                 .buttonStyle(.bordered)
                 .tint(accent)
