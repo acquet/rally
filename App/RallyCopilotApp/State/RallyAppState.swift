@@ -28,6 +28,8 @@ public final class RallyAppState {
     public var navigationPhase: NavigationPhase = .idle
     public var showSettingsSheet: Bool = false
     public var showDestinationSearchSheet: Bool = false
+    public var showQuickReportSheet: Bool = false
+    public var showRoadbookSheet: Bool = false
 
     // MARK: - Core Services (Reusing RallyKit Algorithms)
     public let audioOutput = IOSAudioOutput()
@@ -36,6 +38,7 @@ public final class RallyAppState {
     public let placeSearch = PlaceSearchService()
     private let sessionStore = NavigationSessionStore()
     private let roadContextService = RoadContextService()
+    private let userAlertsStore = UserAlertsStore()
 
     private let scheduler: CoDriverScheduler
     private var routeMatcher = RouteMapMatcher()
@@ -46,18 +49,31 @@ public final class RallyAppState {
     private var lastNearbyFetchDate: Date = .distantPast
     private var lastSessionPersistDate: Date = .distantPast
     private var alertedCameraIds: Set<String> = []
-    private var offRouteSecondsCounter: Double = 0.0
+    private var alertedUserAlertIds: Set<UUID> = []
+    private var offRouteStartedAt: Date?
+    private var hasAnnouncedArrival: Bool = false
     private var isRerouting: Bool = false
 
     // MARK: - Route Planning & Preview State
     public var preferSmallRoads: Bool = true
     public var avoidTolls: Bool = true
     public var destinationStop: RoutePlanStop?
+    public var detourStops: [RoutePlanStop] = []
+    public var isPickingDetourStop: Bool = false
     public var plannedCandidates: [PlannedRouteCandidate] = []
     public var selectedCandidateId: UUID?
     public var isPlanningRoute: Bool = false
     public var activePackage: EnrichedRoutePackage?
     public var lastErrorMessage: String?
+
+    // MARK: - User Reports & Alerts
+    public var userAlerts: [UserMapAlert] = []
+    public var calibrationStatus: CalibrationStatus = CalibrationStatus(
+        state: .uncalibrated,
+        qualityScore: 0.0,
+        mountStabilityScore: 1.0,
+        rotationMatrix: .identity
+    )
 
     // MARK: - Map, Traffic, Speed Limit & Radar Context
     public var showTraffic: Bool = {
@@ -189,6 +205,12 @@ public final class RallyAppState {
         max(0.0, totalRouteDistanceMeters - currentDistanceS)
     }
 
+    public var tripProgressRatio: Double {
+        let total = totalRouteDistanceMeters
+        guard total > 1.0 else { return 0.0 }
+        return min(1.0, max(0.0, currentDistanceS / total))
+    }
+
     public var remainingDurationSeconds: Double {
         let totalDist = totalRouteDistanceMeters
         guard totalDist > 1.0 else { return 0.0 }
@@ -221,6 +243,10 @@ public final class RallyAppState {
             self.simulationSpeedMultiplier = 2.0
             self.idleRoadSpeedLimitKmh = 70
             self.placeSearch.updateRegion(around: turiniStart)
+        }
+
+        if !isUITestMode {
+            self.userAlerts = userAlertsStore.load()
         }
 
         setupSensorCallbacks()
@@ -292,7 +318,7 @@ public final class RallyAppState {
         do {
             let results = try await routePlanner.planRoute(
                 start: start,
-                detours: [],
+                detours: detourStops,
                 destination: destination,
                 options: options
             )
@@ -300,7 +326,7 @@ public final class RallyAppState {
         } catch {
             if let appleCandidates = await planViaAppleMKDirectionsFallback(
                 start: start,
-                detours: [],
+                detours: detourStops,
                 destination: destination,
                 options: options
             ), !appleCandidates.isEmpty {
@@ -318,6 +344,71 @@ public final class RallyAppState {
     public func recalculateCurrentRouteIfPreviewing() async {
         guard navigationPhase == .previewingRoute, let dest = destinationStop else { return }
         await planRoute(to: dest)
+    }
+
+    public func addDetour(_ stop: RoutePlanStop) async {
+        isPickingDetourStop = false
+        detourStops.append(stop)
+        if navigationPhase == .previewingRoute, let dest = destinationStop {
+            await planRoute(to: dest)
+        }
+    }
+
+    public func removeDetour(id: UUID) async {
+        detourStops.removeAll { $0.id == id }
+        if navigationPhase == .previewingRoute, let dest = destinationStop {
+            await planRoute(to: dest)
+        }
+    }
+
+    public func addQuickUserAlert(kind: UserAlertKind, speedLimitKmh: Int? = nil, customText: String? = nil) {
+        guard let coord = displayCoordinate ?? currentCoordinate else { return }
+        let trimmed = customText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spoken = (trimmed?.isEmpty == false) ? trimmed! : kind.defaultSpokenText
+
+        var snappedS: Double?
+        if let pkg = activePackage, !pkg.samples.isEmpty {
+            let proj = LocalENUProjection(origin: pkg.origin)
+            let enu = proj.toENU(coord)
+            var bestDist = 60.0
+            for sPt in pkg.samples {
+                let d = hypot(enu.east - sPt.east, enu.north - sPt.north)
+                if d < bestDist {
+                    bestDist = d
+                    snappedS = sPt.s
+                }
+            }
+        }
+
+        let alert = UserMapAlert(
+            kind: kind,
+            coordinate: coord,
+            speedLimitKmh: speedLimitKmh,
+            spokenText: spoken,
+            snappedRouteS: snappedS
+        )
+        userAlerts.append(alert)
+        if !isUITestMode {
+            userAlertsStore.save(userAlerts)
+        }
+
+        if kind == .radar {
+            routeSpeedCameras.append(SpeedCameraAlert(
+                id: "user-\(alert.id.uuidString)",
+                coordinate: coord,
+                maxSpeedKmh: speedLimitKmh,
+                snappedRouteS: snappedS,
+                label: speedLimitKmh.map { "Radar signalé • \($0) km/h" } ?? "Radar signalé"
+            ))
+        }
+        audioOutput.previewText("Signalement enregistré.")
+    }
+
+    public func clearUserAlerts() {
+        userAlerts.removeAll()
+        routeSpeedCameras.removeAll { $0.id.hasPrefix("user-") }
+        alertedUserAlertIds.removeAll()
+        userAlertsStore.clear()
     }
 
     public func selectCandidate(id: UUID) {
@@ -355,6 +446,8 @@ public final class RallyAppState {
         selectedCandidateId = nil
         activePackage = nil
         destinationStop = nil
+        detourStops = []
+        isPickingDetourStop = false
         sampleSpeedLimitsKmh = []
         routeSpeedCameras = []
         upcomingSpeedCamera = nil
@@ -381,7 +474,9 @@ public final class RallyAppState {
         lastErrorMessage = nil
         activeSpokenBanner = nil
         alertedCameraIds.removeAll()
-        offRouteSecondsCounter = 0.0
+        alertedUserAlertIds.removeAll()
+        offRouteStartedAt = nil
+        hasAnnouncedArrival = false
         currentDistanceS = 0.0
         tripMaxSpeedMPS = 0.0
         tripSpeedSumMPS = 0.0
@@ -418,7 +513,9 @@ public final class RallyAppState {
         isSimulatedDrive = false
         activeSpokenBanner = nil
         alertedCameraIds.removeAll()
-        offRouteSecondsCounter = 0.0
+        alertedUserAlertIds.removeAll()
+        offRouteStartedAt = nil
+        hasAnnouncedArrival = false
         currentDistanceS = 0.0
         currentSpeedMPS = 0.0
         tripMaxSpeedMPS = 0.0
@@ -438,6 +535,8 @@ public final class RallyAppState {
         selectedCandidateId = nil
         activePackage = nil
         destinationStop = nil
+        detourStops = []
+        isPickingDetourStop = false
         navigationPhase = .idle
 
         Task {
@@ -607,8 +706,9 @@ public final class RallyAppState {
     // MARK: - Live Sensor Callbacks (Passive Foreground Tracking + Active 20 Hz EKF)
 
     private func setupSensorCallbacks() {
-        sensorManager.onStateUpdate = { [weak self] fused, _ in
+        sensorManager.onStateUpdate = { [weak self] fused, calStatus in
             guard let self else { return }
+            self.calibrationStatus = calStatus
             // During active simulation, ignore real GPS fixes so they don't hijack the simulated car
             // (CoreLocation stays active solely as the OS background keep-alive anchor!)
             if self.navigationPhase == .navigating && self.isSimulatedDrive {
@@ -634,38 +734,67 @@ public final class RallyAppState {
             }
 
             self.currentSpeedMPS = fused.speedMPS
-            self.currentHeadingDegrees = fused.headingDegrees
             self.recordTripSpeedSample(fused.speedMPS)
 
             var matchedS: Double?
             if let pkg = self.activePackage,
                let m = self.routeMatcher.match(pose: fused, origin: pkg.origin, samples: pkg.samples) {
                 if !m.isOffRoute {
-                    self.offRouteSecondsCounter = 0.0
+                    self.offRouteStartedAt = nil
                     matchedS = m.matchedS
                     self.currentDistanceS = m.matchedS
-                    if m.lateralOffsetMeters <= 18.0,
-                       let snappedSample = pkg.samples.min(by: { abs($0.s - m.matchedS) < abs($1.s - m.matchedS) }) {
-                        self.displayCoordinate = GeoCoordinate(
-                            latitude: snappedSample.latitude,
-                            longitude: snappedSample.longitude,
-                            altitude: snappedSample.elevation
-                        )
+
+                    // Continuous sub-meter road-lock with smooth blend zone (22 m -> 38 m)
+                    if let snapped = m.snappedCoordinate {
+                        if m.lateralOffsetMeters <= 22.0 {
+                            self.displayCoordinate = snapped
+                        } else if m.lateralOffsetMeters <= 38.0 {
+                            let blend = (m.lateralOffsetMeters - 22.0) / 16.0
+                            self.displayCoordinate = GeoCoordinate(
+                                latitude: snapped.latitude + (fused.coordinate.latitude - snapped.latitude) * blend,
+                                longitude: snapped.longitude + (fused.coordinate.longitude - snapped.longitude) * blend,
+                                altitude: fused.coordinate.altitude ?? snapped.altitude
+                            )
+                        } else {
+                            self.displayCoordinate = fused.coordinate
+                        }
                     } else {
                         self.displayCoordinate = fused.coordinate
                     }
+
+                    // Smooth shortest-angle heading blending road tangent (70%) + EKF/GPS heading (30%)
+                    let targetHdg: Double = fused.speedMPS >= 2.5
+                        ? Self.blendAngles(m.routeHeadingDegrees, fused.headingDegrees, weightSecond: 0.30)
+                        : fused.headingDegrees
+                    self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, targetHdg, weightSecond: 0.35)
+
                     self.refreshUpcomingFeatures(atS: m.matchedS)
+
+                    // Arrival vocal announcement once per trip
+                    if !self.hasAnnouncedArrival,
+                       self.currentDistanceS >= 150.0,
+                       self.remainingDistanceMeters <= 35.0 {
+                        self.hasAnnouncedArrival = true
+                        self.audioOutput.previewText("Vous êtes arrivé à destination.")
+                    }
                 } else {
                     self.displayCoordinate = fused.coordinate
-                    self.offRouteSecondsCounter += 0.06
-                    if self.offRouteSecondsCounter >= 6.0,
-                       !self.isRerouting,
-                       let dest = self.destinationStop {
-                        self.triggerAutomaticReroute(from: fused.coordinate, to: dest)
+                    self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, fused.headingDegrees, weightSecond: 0.35)
+                    let now = Date()
+                    if let started = self.offRouteStartedAt {
+                        // Real wall-clock off-route timer (works identically at 20 Hz fg & 1 Hz bg!)
+                        if now.timeIntervalSince(started) >= 5.0,
+                           !self.isRerouting,
+                           let dest = self.destinationStop {
+                            self.triggerAutomaticReroute(from: fused.coordinate, to: dest)
+                        }
+                    } else {
+                        self.offRouteStartedAt = now
                     }
                 }
             } else {
                 self.displayCoordinate = fused.coordinate
+                self.currentHeadingDegrees = fused.headingDegrees
             }
 
             self.persistActiveSession(force: false)
@@ -688,7 +817,7 @@ public final class RallyAppState {
 
     private func triggerAutomaticReroute(from currentCoord: GeoCoordinate, to destination: RoutePlanStop) {
         isRerouting = true
-        offRouteSecondsCounter = 0.0
+        offRouteStartedAt = nil
         audioOutput.previewText("Recalcul de l'itinéraire.")
 
         let startStop = RoutePlanStop(label: "Ma position", coordinate: currentCoord)
@@ -962,6 +1091,37 @@ public final class RallyAppState {
                 await self?.audioOutput.speak(announcement, interruptCurrent: false)
             }
         }
+
+        // User-reported alerts (dangers, bumps, custom voice notes) within 450 m ahead
+        if isNavigating {
+            for alert in userAlerts where alert.kind != .radar && !alertedUserAlertIds.contains(alert.id) {
+                guard let alertS = alert.snappedRouteS else { continue }
+                let dist = alertS - s
+                if dist >= 0.0 && dist <= 450.0 {
+                    alertedUserAlertIds.insert(alert.id)
+                    let announcement = SpokenAnnouncement(
+                        priority: .p1TightCorner,
+                        text: alert.spokenText,
+                        urgentShortText: alert.spokenText,
+                        estimatedDurationSeconds: 2.5,
+                        isCustomWaypointCall: true,
+                        featureDistanceS: alertS
+                    )
+                    Task { [weak self] in
+                        await self?.audioOutput.speak(announcement, interruptCurrent: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func blendAngles(_ a: Double, _ b: Double, weightSecond w: Double) -> Double {
+        var delta = (b - a).truncatingRemainder(dividingBy: 360.0)
+        if delta > 180.0 { delta -= 360.0 }
+        if delta < -180.0 { delta += 360.0 }
+        var out = (a + delta * w).truncatingRemainder(dividingBy: 360.0)
+        if out < 0.0 { out += 360.0 }
+        return out
     }
 
     private func nearestSampleIndex(atS s: Double, in samples: [RoadSample]) -> Int? {

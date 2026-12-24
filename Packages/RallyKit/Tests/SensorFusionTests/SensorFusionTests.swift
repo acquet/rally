@@ -185,4 +185,102 @@ final class SensorFusionTests: XCTestCase {
         XCTAssertFalse(horizon.isPausedOnParkingOrOffRoad)
         XCTAssertNotNil(horizon.upcomingRoundaboutDistanceMeters)
     }
+
+    func testRouteMapMatcherInterpolatesSubMeterContinuousPosition() {
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+        let proj = LocalENUProjection(origin: origin)
+        // Straight North road sampled every 20 m
+        let samples: [RoadSample] = stride(from: 0.0, through: 100.0, by: 20.0).map { s in
+            let geo = proj.toGeodetic(ENUCoordinate(east: 0.0, north: s, up: 0.0))
+            return RoadSample(
+                s: s,
+                latitude: geo.latitude,
+                longitude: geo.longitude,
+                east: 0.0,
+                north: s,
+                elevation: 1600.0,
+                headingDegrees: 0.0
+            )
+        }
+
+        // Vehicle positioned at (east: +3.2 m, north: 47.4 m) between s=40 and s=60
+        let vehicleGeo = proj.toGeodetic(ENUCoordinate(east: 3.2, north: 47.4, up: 0.0))
+        let pose = FusedVehicleState(
+            coordinate: vehicleGeo,
+            east: 3.2,
+            north: 47.4,
+            speedMPS: 15.0,
+            headingDegrees: 0.0
+        )
+
+        var matcher = RouteMapMatcher()
+        let result = matcher.match(pose: pose, origin: origin, samples: samples)
+        XCTAssertNotNil(result)
+        XCTAssertEqual(result?.matchedS ?? -1.0, 47.4, accuracy: 0.25)
+        XCTAssertEqual(result?.lateralOffsetMeters ?? -1.0, 3.2, accuracy: 0.25)
+        XCTAssertNotNil(result?.snappedCoordinate)
+        XCTAssertEqual(result?.isOffRoute, false)
+    }
+
+    func testVehicleEKFStationaryZUPTAndCoarseToPreciseSnap() {
+        var ekf = VehicleEKF()
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+        let proj = LocalENUProjection(origin: origin)
+        let t0 = Date(timeIntervalSince1970: 3_000_000)
+
+        // Cold-start coarse cell-tower fix (40 m accuracy) at origin
+        ekf.update(gps: GPSFix(
+            coordinate: origin,
+            horizontalAccuracyMeters: 40.0,
+            speedMPS: 0.0,
+            courseDegrees: -1.0,
+            timestamp: t0
+        ))
+
+        // Sharp 4 m GNSS fix arrives 30 m North -> must snap immediately
+        let sharpCoord = proj.toGeodetic(ENUCoordinate(east: 0.0, north: 30.0, up: 0.0))
+        ekf.update(gps: GPSFix(
+            coordinate: sharpCoord,
+            horizontalAccuracyMeters: 4.0,
+            speedMPS: 0.0,
+            courseDegrees: -1.0,
+            timestamp: t0.addingTimeInterval(1.0)
+        ))
+        let snapped = ekf.currentState(at: t0.addingTimeInterval(1.0))
+        XCTAssertEqual(snapped?.north ?? 0.0, 30.0, accuracy: 0.5)
+
+        // Stationary bounce (+4 m East noise at 0.1 m/s) should stay tightly damped by ZUPT
+        let noisyCoord = proj.toGeodetic(ENUCoordinate(east: 4.0, north: 30.0, up: 0.0))
+        ekf.update(gps: GPSFix(
+            coordinate: noisyCoord,
+            horizontalAccuracyMeters: 6.0,
+            speedMPS: 0.1,
+            courseDegrees: -1.0,
+            timestamp: t0.addingTimeInterval(2.0)
+        ))
+        let stationary = ekf.currentState(at: t0.addingTimeInterval(2.0))
+        XCTAssertLessThan(abs(stationary?.east ?? 99.0), 1.0)
+        XCTAssertEqual(stationary?.speedMPS ?? 99.0, 0.0, accuracy: 0.01)
+    }
+
+    func testVehicleEKFLatencyCompensatedStateProjectsForward() {
+        var ekf = VehicleEKF()
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+        let t0 = Date(timeIntervalSince1970: 4_000_000)
+
+        // Heading North (0°) at 25 m/s
+        ekf.update(gps: GPSFix(
+            coordinate: origin,
+            horizontalAccuracyMeters: 3.5,
+            speedMPS: 25.0,
+            courseDegrees: 0.0,
+            timestamp: t0
+        ))
+
+        // 0.30 s later -> expect ~7.5 m forward projection North
+        let comp = ekf.latencyCompensatedState(at: t0.addingTimeInterval(0.30))
+        XCTAssertNotNil(comp)
+        XCTAssertEqual(comp?.north ?? 0.0, 7.5, accuracy: 0.5)
+        XCTAssertEqual(comp?.east ?? 99.0, 0.0, accuracy: 0.5)
+    }
 }

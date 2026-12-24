@@ -192,11 +192,12 @@ struct DestinationSearchSheet: View {
                 }
                 .listStyle(.insetGrouped)
             }
-            .navigationTitle("Destination")
+            .navigationTitle(appState.isPickingDetourStop ? "Ajouter une étape" : "Destination")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Fermer") {
+                        appState.isPickingDetourStop = false
                         appState.placeSearch.clearQuery()
                         dismiss()
                     }
@@ -229,10 +230,15 @@ struct DestinationSearchSheet: View {
     }
 
     private func launchDestination(_ stop: RoutePlanStop) {
+        let addingDetour = appState.isPickingDetourStop
         appState.placeSearch.clearQuery()
         dismiss()
         Task {
-            await appState.planRoute(to: stop)
+            if addingDetour {
+                await appState.addDetour(stop)
+            } else {
+                await appState.planRoute(to: stop)
+            }
         }
     }
 }

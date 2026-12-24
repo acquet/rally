@@ -63,7 +63,10 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     private var calibrator = PhoneToVehicleCalibrator()
     private var ekf = VehicleEKF()
     private var latestRawUserAccel = Vector3D.zero
+    private var smoothedUserAccel = Vector3D.zero
     private var latestCompassHeadingDegrees: Double?
+    private var trackingStartedAt: Date?
+    private var lastValidGPSTimestamp: Date?
     private var isRunning = false
     private var isPassiveTracking = false
     private var isBackgroundKeepAliveActive = false
@@ -78,12 +81,24 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     public private(set) var isReducedAccuracy: Bool = false
     public private(set) var latestState: FusedVehicleState?
     public private(set) var latestHorizontalAccuracyMeters: Double?
+    public private(set) var gpsFixRateHz: Double = 0.0
+    public private(set) var latestLatencySeconds: Double = 0.0
+    public private(set) var rejectedOutlierCount: Int = 0
     public private(set) var calibrationStatus: CalibrationStatus = CalibrationStatus(
         state: .uncalibrated,
         qualityScore: 0.0,
         mountStabilityScore: 1.0,
         rotationMatrix: .identity
     )
+
+    public var accuracyStatusLabel: String {
+        switch authorizationStatus {
+        case .denied, .restricted: return "GPS refusé"
+        case .notDetermined: return "En attente"
+        default:
+            return isReducedAccuracy ? "Précision réduite" : "Position exacte"
+        }
+    }
 
     public override init() {
         super.init()
@@ -125,6 +140,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     /// so the map continuously tracks the user's live position, heading, and speed while idle.
     public func startPassiveTracking() {
         isPassiveTracking = true
+        if trackingStartedAt == nil { trackingStartedAt = Date() }
         if authorizationStatus == .notDetermined {
             locationManager.requestWhenInUseAuthorization()
         }
@@ -185,6 +201,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     public func start() {
         guard !isRunning else { return }
         isRunning = true
+        if trackingStartedAt == nil { trackingStartedAt = Date() }
 
         if authorizationStatus == .notDetermined {
             locationManager.requestWhenInUseAuthorization()
@@ -234,22 +251,29 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     private func handleIMUSample(_ sample: IMUSample) {
         guard isRunning else { return }
         latestRawUserAccel = sample.userAccelerationMPS2
+        // 3-sample EMA smooths road-bump spikes before longitudinal axis calibration
+        smoothedUserAccel = smoothedUserAccel * 0.65 + sample.userAccelerationMPS2 * 0.35
         let isStationary = (latestState?.speedMPS ?? 0.0) < 0.8
         calibrator.ingest(imu: sample, isVehicleStationary: isStationary)
 
+        let calState = calibrator.status.state
         let vAccel = calibrator.toVehicleFrame(sample.userAccelerationMPS2)
         let vGyro = calibrator.toVehicleFrame(sample.rotationRateRadS)
-        ekf.predict(vehicleAccelMPS2: vAccel, vehicleYawRateRadS: vGyro.z, timestamp: sample.timestamp)
+
+        // Gate uncalibrated phone axes so they never corrupt EKF velocity/position
+        let ekfAccel: Vector3D = (calState == .calibrated) ? vAccel : .zero
+        let ekfYawRate: Double = (calState == .calibrated || calState == .gravityOnly) ? vGyro.z : 0.0
+        ekf.predict(vehicleAccelMPS2: ekfAccel, vehicleYawRateRadS: ekfYawRate, timestamp: sample.timestamp)
 
         onHighRateCalibratedIMU?(vAccel, sample.timestamp)
 
-        // Publish smooth 20 Hz pose updates (every 2–3 IMU ticks at 50 Hz) for fluid 3D map animation
+        // Publish smooth 20 Hz latency-compensated pose updates for crisp 3D map animation
         imuPublishCounter += 1
         if imuPublishCounter >= 3 {
             imuPublishCounter = 0
             calibrationStatus = calibrator.status
-            if var fused = ekf.currentState(at: sample.timestamp) {
-                // Use magnetometer heading when stationary/very slow (< 2 m/s) where GPS course is noisy
+            let now = Date()
+            if var fused = ekf.latencyCompensatedState(at: now, maxLeadSeconds: 0.40) ?? ekf.currentState(at: sample.timestamp) {
                 if fused.speedMPS < 2.0, let compass = latestCompassHeadingDegrees {
                     fused.headingDegrees = compass
                 }
@@ -310,7 +334,8 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
                 altitude: loc.verticalAccuracy >= 0 ? loc.altitude : nil
             ),
             horizontalAccuracyMeters: loc.horizontalAccuracy,
-            speedMPS: max(0.0, loc.speed),
+            // Keep raw loc.speed so negative invalid values (-1) are NOT clamped to fake 0 m/s stops!
+            speedMPS: loc.speed,
             speedAccuracyMPS: loc.speedAccuracy >= 0 ? loc.speedAccuracy : 0.6,
             courseDegrees: loc.course,
             courseAccuracyDegrees: loc.courseAccuracy >= 0 ? loc.courseAccuracy : 10.0,
@@ -327,21 +352,42 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     }
 
     private func handleGPSFix(_ fix: GPSFix) {
-        // Once initialized with a good fix, ignore low-quality cell-tower jumps (> 45 m)
-        if ekf.isInitialized && fix.horizontalAccuracyMeters > 45.0 {
+        // Cold-start guard: during first 3 s before lock, reject coarse cell-tower fixes (> 50 m)
+        if !ekf.isInitialized,
+           fix.horizontalAccuracyMeters > 50.0,
+           let started = trackingStartedAt,
+           Date().timeIntervalSince(started) < 3.0 {
+            rejectedOutlierCount += 1
             return
         }
+        // Once initialized with a good fix, ignore low-quality cell-tower jumps (> 45 m)
+        if ekf.isInitialized && fix.horizontalAccuracyMeters > 45.0 {
+            rejectedOutlierCount += 1
+            return
+        }
+
+        let now = Date()
+        if let prevTs = lastValidGPSTimestamp {
+            let dt = fix.timestamp.timeIntervalSince(prevTs)
+            if dt > 0.02 && dt < 5.0 {
+                let instHz = 1.0 / dt
+                gpsFixRateHz = gpsFixRateHz == 0.0 ? instHz : (gpsFixRateHz * 0.7 + instHz * 0.3)
+            }
+        }
+        lastValidGPSTimestamp = fix.timestamp
+        latestLatencySeconds = max(0.0, now.timeIntervalSince(fix.timestamp))
         latestHorizontalAccuracyMeters = fix.horizontalAccuracyMeters
+
         if fix.isSpeedValid {
             calibrator.ingestLongitudinalObservation(
                 gpsSpeedMPS: fix.speedMPS,
                 timestamp: fix.timestamp,
-                imuUserAccelMPS2: latestRawUserAccel
+                imuUserAccelMPS2: smoothedUserAccel
             )
         }
         ekf.update(gps: fix)
         calibrationStatus = calibrator.status
-        if var fused = ekf.currentState(at: fix.timestamp) {
+        if var fused = ekf.latencyCompensatedState(at: now, maxLeadSeconds: 0.40) ?? ekf.currentState(at: fix.timestamp) {
             if fused.speedMPS < 2.0, let compass = latestCompassHeadingDegrees {
                 fused.headingDegrees = compass
             }

@@ -23,6 +23,58 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Précision GPS & Capteurs") {
+                    HStack {
+                        Text("Précision GPS")
+                        Spacer()
+                        let accText = appState.currentGPSAccuracyMeters.map { "±\(Int($0.rounded())) m • " } ?? ""
+                        Text("\(accText)\(appState.sensorManager.accuracyStatusLabel)")
+                            .font(.caption.bold())
+                            .foregroundStyle(appState.isReducedGPSAccuracy ? .orange : .green)
+                            .lineLimit(1)
+                    }
+
+                    if appState.isReducedGPSAccuracy {
+                        Button {
+                            appState.sensorManager.requestFullAccuracyIfNeeded()
+                        } label: {
+                            Label("Activer la Position Exacte", systemImage: "location.fill")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+
+                    HStack {
+                        Text("Calibration IMU")
+                        Spacer()
+                        let (calLabel, calColor): (String, Color) = switch appState.calibrationStatus.state {
+                        case .calibrated: ("Calibré", .green)
+                        case .gravityOnly: ("Gravité OK", .yellow)
+                        case .uncalibrated: ("En attente", .secondary)
+                        case .mountDisturbed: ("Support bougé", .red)
+                        }
+                        Text(calLabel)
+                            .font(.caption.bold())
+                            .foregroundStyle(calColor)
+                    }
+
+                    Button {
+                        appState.sensorManager.recalibrateMount()
+                    } label: {
+                        Label("Recalibrer le support IMU", systemImage: "gyroscope")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.cyan)
+                    }
+
+                    if !appState.userAlerts.isEmpty {
+                        Button(role: .destructive) {
+                            appState.clearUserAlerts()
+                        } label: {
+                            Label("Effacer mes signalements (\(appState.userAlerts.count))", systemImage: "trash")
+                        }
+                    }
+                }
+
                 Section("Arrière-plan & Carte") {
                     Toggle("Afficher le trafic en direct", isOn: $appState.showTraffic)
                         .tint(.cyan)

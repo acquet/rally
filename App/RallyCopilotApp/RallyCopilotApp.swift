@@ -43,5 +43,13 @@ struct MainTabView: View {
             DestinationSearchSheet(appState: appState)
                 .preferredColorScheme(.dark)
         }
+        .sheet(isPresented: $appState.showQuickReportSheet) {
+            QuickReportSheet(appState: appState)
+                .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $appState.showRoadbookSheet) {
+            RouteRoadbookSheet(appState: appState)
+                .preferredColorScheme(.dark)
+        }
     }
 }

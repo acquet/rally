@@ -160,10 +160,43 @@ public struct VehicleEKF: Sendable {
         let posSigma = max(1.5, gps.horizontalAccuracyMeters)
         let posVar = posSigma * posSigma
 
+        let dx = enu.east - x[0]
+        let dy = enu.north - x[1]
+        let disp = hypot(dx, dy)
+
+        // Coarse-to-precise fast snap: when cold-started on a coarse cell/Wi-Fi fix (>22 m)
+        // and a sharp GNSS lock (<=12 m) arrives, snap immediately instead of lagging behind.
+        let currentPosStd = sqrt(max(0.0, 0.5 * (P[0 * 6 + 0] + P[1 * 6 + 1])))
+        if currentPosStd > 22.0 && posSigma <= 12.0 {
+            x[0] = enu.east
+            x[1] = enu.north
+            P[0 * 6 + 0] = posVar
+            P[1 * 6 + 1] = posVar
+            if gps.isSpeedValid {
+                let spdSigma = gps.speedAccuracyMPS > 0.0 ? max(0.3, gps.speedAccuracyMPS) : 1.0
+                scalarUpdate(stateIndex: 2, measurement: gps.speedMPS, variance: spdSigma * spdSigma)
+                x[2] = max(0.0, x[2])
+            }
+            if gps.isCourseValid {
+                let measPsi = compassToMathRadians(gps.courseDegrees)
+                let crsDeg = gps.courseAccuracyDegrees > 0.0 ? max(3.0, gps.courseAccuracyDegrees) : 12.0
+                let crsRad = crsDeg * .pi / 180.0
+                scalarAngularUpdate(stateIndex: 3, measurementRad: measPsi, variance: crsRad * crsRad)
+            }
+            lastGPSTimestamp = gps.timestamp
+            return
+        }
+
+        // Multipath velocity-jump rejection (e.g. urban canyon reflection > 288 km/h)
+        if gapSeconds > 0.05 && gapSeconds < 4.0 && posSigma > 12.0 {
+            let impliedSpeed = disp / gapSeconds
+            if impliedSpeed > 80.0 {
+                return
+            }
+        }
+
         // Outlier rejection on position (Mahalanobis check, bypassed during tunnel recovery)
         if gapSeconds < 5.0 {
-            let dx = enu.east - x[0]
-            let dy = enu.north - x[1]
             let innovVar = max(4.0, P[0 * 6 + 0] + P[1 * 6 + 1] + 2.0 * posVar)
             let mahalSq = (dx * dx + dy * dy) / innovVar
             if mahalSq > 36.0 { // > 6 sigma impossible jump -> ignore glitch fix
@@ -171,12 +204,24 @@ public struct VehicleEKF: Sendable {
             }
         }
 
+        // Zero-Velocity Update (ZUPT): damp stationary bounce & accelerometer bias drift
+        let isStationaryFix = gps.isSpeedValid && gps.speedMPS < 0.45 && gps.horizontalAccuracyMeters <= 25.0
+        let effectivePosVar: Double
+        if isStationaryFix && disp < max(6.0, posSigma * 1.2) {
+            effectivePosVar = posVar * 9.0
+            scalarUpdate(stateIndex: 2, measurement: 0.0, variance: 0.04)
+            x[2] = 0.0
+            x[5] *= 0.85
+        } else {
+            effectivePosVar = posVar
+        }
+
         // 1. Scalar sequential updates for East (idx 0) and North (idx 1)
-        scalarUpdate(stateIndex: 0, measurement: enu.east, variance: posVar)
-        scalarUpdate(stateIndex: 1, measurement: enu.north, variance: posVar)
+        scalarUpdate(stateIndex: 0, measurement: enu.east, variance: effectivePosVar)
+        scalarUpdate(stateIndex: 1, measurement: enu.north, variance: effectivePosVar)
 
         // 2. Speed update (idx 2)
-        if gps.isSpeedValid {
+        if gps.isSpeedValid && !isStationaryFix {
             let spdSigma = gps.speedAccuracyMPS > 0.0 ? max(0.3, gps.speedAccuracyMPS) : 1.0
             scalarUpdate(stateIndex: 2, measurement: gps.speedMPS, variance: spdSigma * spdSigma)
             x[2] = max(0.0, x[2])
@@ -229,6 +274,32 @@ public struct VehicleEKF: Sendable {
             matchedRouteDistanceS: matchedRouteS,
             timestamp: now
         )
+    }
+
+    /// Returns a latency-compensated pose projected forward along the estimated velocity & heading
+    /// to counter CoreLocation/GNSS delivery latency (typically 0.15–0.40 s) at driving speeds.
+    public func latencyCompensatedState(
+        at now: Date = Date(),
+        maxLeadSeconds: Double = 0.45,
+        matchedRouteS: Double? = nil
+    ) -> FusedVehicleState? {
+        guard var state = currentState(at: now, matchedRouteS: matchedRouteS),
+              let proj = projection else {
+            return nil
+        }
+        let refTime = max(lastIMUTimestamp ?? .distantPast, lastGPSTimestamp ?? .distantPast)
+        guard refTime != .distantPast else { return state }
+
+        let lead = min(max(0.0, maxLeadSeconds), max(0.0, now.timeIntervalSince(refTime)))
+        if lead > 0.01 && state.speedMPS >= 2.0 {
+            let dist = state.speedMPS * lead
+            let newEast = state.east + dist * cos(x[3])
+            let newNorth = state.north + dist * sin(x[3])
+            state.east = newEast
+            state.north = newNorth
+            state.coordinate = proj.toGeodetic(ENUCoordinate(east: newEast, north: newNorth, up: 0.0))
+        }
+        return state
     }
 
     // MARK: - Scalar Joseph-Form EKF Updates (Exact & Numerically Stable)

@@ -185,6 +185,30 @@ struct WazeNavigationView: View {
                 }
             }
 
+            // User-Reported Alerts (Danger / Bump / Custom Voice Note)
+            ForEach(appState.userAlerts.filter { $0.kind != .radar }) { alert in
+                let alertColor: Color = switch alert.kind {
+                case .danger: .red
+                case .bump: .yellow
+                case .customCall: .cyan
+                case .radar: .orange
+                }
+                Annotation(alert.kind.titleFR, coordinate: CLLocationCoordinate2D(latitude: alert.coordinate.latitude, longitude: alert.coordinate.longitude)) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.black.opacity(0.90))
+                            .frame(width: 28, height: 28)
+                        Circle()
+                            .stroke(alertColor, lineWidth: 2)
+                            .frame(width: 28, height: 28)
+                        Image(systemName: alert.kind.systemImage)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(alertColor)
+                    }
+                    .shadow(color: .black.opacity(0.6), radius: 4)
+                }
+            }
+
             // Fixed Radar / Speed-Camera Pins (OSM + demo in UITestMode)
             ForEach(appState.routeSpeedCameras) { cam in
                 Annotation(cam.label, coordinate: CLLocationCoordinate2D(latitude: cam.coordinate.latitude, longitude: cam.coordinate.longitude)) {
@@ -321,10 +345,10 @@ struct WazeNavigationView: View {
                 let coords = (remaining.count >= 2 ? remaining : samples).map {
                     GeoCoordinate(latitude: $0.latitude, longitude: $0.longitude)
                 }
-                if let region = boundingRegion(for: coords, paddingFactor: 1.85, southShiftRatio: -0.05) {
+                if let region = boundingRegion(for: coords, paddingFactor: 1.95, southShiftRatio: -0.08) {
                     let latMeters = region.span.latitudeDelta * 111_000.0
                     let lonMeters = region.span.longitudeDelta * 111_000.0 * cos(region.center.latitude * .pi / 180.0)
-                    let camDistance = max(1200.0, max(latMeters * 1.45, lonMeters * 2.2))
+                    let camDistance = max(1800.0, max(latMeters * 2.25, lonMeters * 2.9))
                     cameraPosition = .camera(MapCamera(
                         centerCoordinate: region.center,
                         distance: camDistance,
@@ -378,12 +402,15 @@ struct WazeNavigationView: View {
 
     private var idleBottomSection: some View {
         VStack(spacing: 10) {
-            // Speed Cluster (Speedometer + French Speed Sign) & Recenter row above bottom search card
+            // Speed Cluster (Speedometer + French Speed Sign) & Floating Right Actions above bottom search card
             HStack(alignment: .bottom) {
                 speedClusterView
                 Spacer()
-                if !isFollowingUser {
-                    recenterCapsuleButton
+                VStack(spacing: 8) {
+                    if !isFollowingUser {
+                        recenterCapsuleButton
+                    }
+                    quickReportCircleButton
                 }
             }
 
@@ -610,6 +637,71 @@ struct WazeNavigationView: View {
                     }
                 }
 
+                // Removable intermediate detour chips (if any)
+                if !appState.detourStops.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(appState.detourStops) { detour in
+                                HStack(spacing: 4) {
+                                    Text("Via \(detour.label)")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.orange)
+                                        .lineLimit(1)
+                                    Button {
+                                        Task { await appState.removeDetour(id: detour.id) }
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange.opacity(0.85))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(.orange.opacity(0.16), in: Capsule())
+                                .overlay(Capsule().stroke(.orange.opacity(0.5), lineWidth: 1))
+                            }
+                        }
+                    }
+                }
+
+                // Compact utility chips: + Étape & Notes (Roadbook)
+                HStack(spacing: 8) {
+                    Button {
+                        appState.isPickingDetourStop = true
+                        appState.showDestinationSearchSheet = true
+                    } label: {
+                        Label("Étape", systemImage: "plus.circle.fill")
+                            .font(.caption2.bold())
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.orange.opacity(0.16), in: Capsule())
+                            .overlay(Capsule().stroke(.orange.opacity(0.55), lineWidth: 1))
+                            .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("addDetourButton")
+
+                    Button {
+                        appState.showRoadbookSheet = true
+                    } label: {
+                        Label("Notes", systemImage: "list.bullet.rectangle")
+                            .font(.caption2.bold())
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.cyan.opacity(0.16), in: Capsule())
+                            .overlay(Capsule().stroke(.cyan.opacity(0.55), lineWidth: 1))
+                            .foregroundStyle(.cyan)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appState.activePackage == nil)
+                    .accessibilityIdentifier("roadbookButton")
+
+                    Spacer()
+                }
+
                 // Selected Route Summary Metrics
                 if let cand = appState.selectedCandidate {
                     let cornerCount = appState.activePackage?.paceNotes.count ?? 0
@@ -764,6 +856,7 @@ struct WazeNavigationView: View {
                 if !isFollowingUser {
                     recenterCapsuleButton
                 }
+                quickReportCircleButton
                 Button {
                     is3DMode.toggle()
                     isFollowingUser = true
@@ -800,7 +893,9 @@ struct WazeNavigationView: View {
             }
             .padding(.horizontal, 2)
 
-            Divider().overlay(Color.white.opacity(0.14))
+            ProgressView(value: appState.tripProgressRatio)
+                .tint(.cyan)
+                .scaleEffect(x: 1, y: 0.75, anchor: .center)
 
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -982,6 +1077,23 @@ struct WazeNavigationView: View {
         .padding(.vertical, 7)
         .background(.black.opacity(0.92), in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.orange, lineWidth: 1.8))
+    }
+
+    private var quickReportCircleButton: some View {
+        Button {
+            appState.showQuickReportSheet = true
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(.black)
+                .frame(width: 44, height: 44)
+                .background(.orange, in: Circle())
+                .overlay(Circle().stroke(.white.opacity(0.5), lineWidth: 1.2))
+                .shadow(color: .black.opacity(0.55), radius: 6)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("quickReportButton")
+        .accessibilityLabel("Signaler une alerte")
     }
 
     private var recenterCapsuleButton: some View {

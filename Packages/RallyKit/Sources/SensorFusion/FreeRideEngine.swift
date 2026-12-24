@@ -9,12 +9,21 @@ public struct RouteMatchResult: Hashable, Sendable {
     public var lateralOffsetMeters: Double
     public var routeHeadingDegrees: Double
     public var isOffRoute: Bool
+    /// Sub-meter continuously interpolated point snapped onto the route polyline segment.
+    public var snappedCoordinate: GeoCoordinate?
 
-    public init(matchedS: Double, lateralOffsetMeters: Double, routeHeadingDegrees: Double, isOffRoute: Bool) {
+    public init(
+        matchedS: Double,
+        lateralOffsetMeters: Double,
+        routeHeadingDegrees: Double,
+        isOffRoute: Bool,
+        snappedCoordinate: GeoCoordinate? = nil
+    ) {
         self.matchedS = matchedS
         self.lateralOffsetMeters = lateralOffsetMeters
         self.routeHeadingDegrees = routeHeadingDegrees
         self.isOffRoute = isOffRoute
+        self.snappedCoordinate = snappedCoordinate
     }
 }
 
@@ -93,17 +102,71 @@ public struct RouteMapMatcher: Sendable {
         }
 
         let matched = samples[bestIdx]
-        let offRoute = bestLateral > offRouteThresholdMeters
+        var finalS = matched.s
+        var finalLateral = bestLateral
+        var finalHeading = matched.headingDegrees
+        var snappedCoord: GeoCoordinate? = GeoCoordinate(
+            latitude: matched.latitude,
+            longitude: matched.longitude,
+            altitude: matched.elevation
+        )
+
+        // Sub-meter orthogonal projection onto the two adjacent segments around bestIdx
+        let originAlt = origin.altitude ?? 0.0
+        func projectOntoSegment(_ a: RoadSample, _ b: RoadSample) -> (s: Double, latDist: Double, heading: Double, coord: GeoCoordinate) {
+            let vx = b.east - a.east
+            let vy = b.north - a.north
+            let lenSq = vx * vx + vy * vy
+            let t = lenSq > 1e-9
+                ? max(0.0, min(1.0, ((enu.east - a.east) * vx + (enu.north - a.north) * vy) / lenSq))
+                : 0.0
+            let pe = a.east + t * vx
+            let pn = a.north + t * vy
+            let pEle = a.elevation + t * (b.elevation - a.elevation)
+            let ps = a.s + t * (b.s - a.s)
+            let d = hypot(enu.east - pe, enu.north - pn)
+
+            var dHdg = (b.headingDegrees - a.headingDegrees).truncatingRemainder(dividingBy: 360.0)
+            if dHdg > 180.0 { dHdg -= 360.0 }
+            if dHdg < -180.0 { dHdg += 360.0 }
+            var h = (a.headingDegrees + t * dHdg).truncatingRemainder(dividingBy: 360.0)
+            if h < 0.0 { h += 360.0 }
+
+            let geo = proj.toGeodetic(ENUCoordinate(east: pe, north: pn, up: pEle - originAlt))
+            return (ps, d, h, geo)
+        }
+
+        if samples.count >= 2 {
+            var bestSeg: (s: Double, latDist: Double, heading: Double, coord: GeoCoordinate)?
+            if bestIdx > 0 {
+                bestSeg = projectOntoSegment(samples[bestIdx - 1], samples[bestIdx])
+            }
+            if bestIdx + 1 < samples.count {
+                let fwd = projectOntoSegment(samples[bestIdx], samples[bestIdx + 1])
+                if bestSeg == nil || fwd.latDist < bestSeg!.latDist {
+                    bestSeg = fwd
+                }
+            }
+            if let seg = bestSeg {
+                finalS = seg.s
+                finalLateral = seg.latDist
+                finalHeading = seg.heading
+                snappedCoord = seg.coord
+            }
+        }
+
+        let offRoute = finalLateral > offRouteThresholdMeters
         if !offRoute {
-            lastMatchedS = matched.s
+            lastMatchedS = finalS
             lastTimestamp = pose.timestamp
         }
 
         return RouteMatchResult(
-            matchedS: matched.s,
-            lateralOffsetMeters: bestLateral,
-            routeHeadingDegrees: matched.headingDegrees,
-            isOffRoute: offRoute
+            matchedS: finalS,
+            lateralOffsetMeters: finalLateral,
+            routeHeadingDegrees: finalHeading,
+            isOffRoute: offRoute,
+            snappedCoordinate: snappedCoord
         )
     }
 }
