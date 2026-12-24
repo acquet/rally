@@ -51,7 +51,7 @@ struct ChronoSegmentsView: View {
                     Toggle(isOn: $appState.autoDetectAllSegments) {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Détection automatique en roulant")
-                                .font(.subheadline.semibold())
+                                .font(.subheadline.weight(.semibold))
                             Text("Déclenche le chrono dès le passage sur la ligne de départ")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
