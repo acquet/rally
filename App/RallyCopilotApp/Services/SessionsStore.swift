@@ -121,9 +121,14 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
     ) -> DriveSessionRecord? {
         guard samples.count >= 2 else { return nil }
         let dist = samples.last?.distanceMeters ?? 0.0
-        let duration = max(1.0, endedAt.timeIntervalSince(startedAt))
-        let avgSpeed = dist > 1.0 ? (dist / duration) * 3.6 : (samples.map(\.speedKmh).reduce(0, +) / Double(samples.count))
+        let sampleDuration = samples.last?.timestampOffsetSeconds ?? 0.0
+        let duration = max(1.0, sampleDuration > 0.5 ? sampleDuration : endedAt.timeIntervalSince(startedAt))
         let maxSpeed = samples.map(\.speedKmh).max() ?? 0.0
+        let movingSamples = samples.dropFirst().map(\.speedKmh)
+        let sampleAvgSpeed = movingSamples.isEmpty ? 0.0 : (movingSamples.reduce(0.0, +) / Double(movingSamples.count))
+        let rawDistAvg = dist > 1.0 ? (dist / duration) * 3.6 : sampleAvgSpeed
+        // Guard against wall-clock vs simulation-multiplier skew (avg can never physically exceed max)
+        let avgSpeed = min(maxSpeed, rawDistAvg > maxSpeed * 1.01 ? sampleAvgSpeed : rawDistAvg)
         let maxLatG = samples.map { abs($0.lateralG) }.max() ?? 0.0
         let maxBrakeG = samples.compactMap { $0.longitudinalG < 0 ? -$0.longitudinalG : nil }.max() ?? 0.0
         let maxAccelG = samples.compactMap { $0.longitudinalG > 0 ? $0.longitudinalG : nil }.max() ?? 0.0

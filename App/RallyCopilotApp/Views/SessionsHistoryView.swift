@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct SessionsHistoryView: View {
     @Bindable var appState: RallyAppState
     @State private var showImporter = false
+    @State private var selectedSessionId: UUID?
     @State private var sessionToDelete: DriveSessionRecord?
 
     var body: some View {
@@ -113,8 +114,8 @@ struct SessionsHistoryView: View {
                         )
                     } else {
                         ForEach(Array(appState.sessions.enumerated()), id: \.element.id) { idx, session in
-                            NavigationLink {
-                                SessionDetailReplayView(appState: appState, sessionId: session.id)
+                            Button {
+                                selectedSessionId = session.id
                             } label: {
                                 sessionCard(session)
                             }
@@ -136,6 +137,9 @@ struct SessionsHistoryView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("Sessions")
+            .navigationDestination(item: $selectedSessionId) { sid in
+                SessionDetailReplayView(appState: appState, sessionId: sid)
+            }
             .fileImporter(
                 isPresented: $showImporter,
                 allowedContentTypes: [UTType(filenameExtension: "gpx") ?? .xml, UTType(filenameExtension: "tcx") ?? .xml, .xml],
