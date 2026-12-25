@@ -28,6 +28,7 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
     private var clipCache: [String: AVAudioPCMBuffer] = [:]
     private var chimeBuffer: AVAudioPCMBuffer?
     private var isPlayingStudioClips: Bool = false
+    private var studioPlaybackGeneration: Int = 0
     private var unduckWorkItem: DispatchWorkItem?
     private let playbackFormat = AVAudioFormat(standardFormatWithSampleRate: 44_100.0, channels: 1)!
     private let isUITestMode = ProcessInfo.processInfo.arguments.contains("-UITestMode")
@@ -279,6 +280,7 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
     }
 
     private func stopPlaybackImmediately() {
+        studioPlaybackGeneration &+= 1
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -363,10 +365,12 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
             if player.isPlaying {
                 player.stop()
             }
+            studioPlaybackGeneration &+= 1
+            let gen = studioPlaybackGeneration
             isPlayingStudioClips = true
             player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.studioPlaybackGeneration == gen else { return }
                     self.isPlayingStudioClips = false
                     self.scheduleDebouncedUnduck()
                 }
