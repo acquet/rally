@@ -122,7 +122,7 @@ struct RouteBuilderSheet: View {
                                     activePinTarget = target
                                 } label: {
                                     HStack(spacing: 4) {
-                                        Circle().fill(target.color).frame(width: 7, height: 7)
+                                        Circle().fill(selected ? Color.black.opacity(0.65) : target.color).frame(width: 7, height: 7)
                                         Text(target.label)
                                             .font(.caption.bold())
                                             .lineLimit(1)

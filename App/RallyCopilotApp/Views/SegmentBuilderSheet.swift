@@ -144,7 +144,7 @@ struct SegmentBuilderSheet: View {
                                     activeTarget = target
                                 } label: {
                                     HStack(spacing: 4) {
-                                        Circle().fill(target.color).frame(width: 7, height: 7)
+                                        Circle().fill(selected ? Color.black.opacity(0.65) : target.color).frame(width: 7, height: 7)
                                         Text(target.label)
                                             .font(.caption.bold())
                                             .lineLimit(1)
@@ -163,16 +163,7 @@ struct SegmentBuilderSheet: View {
                         Spacer()
 
                         HStack {
-                            Button {
-                                showSearchSheet = true
-                            } label: {
-                                Image(systemName: "magnifyingglass")
-                                    .font(.callout.bold())
-                                    .foregroundStyle(.white)
-                                    .frame(width: 38, height: 38)
-                                    .background(.black.opacity(0.85), in: Circle())
-                            }
-                            .buttonStyle(.plain)
+                            Color.clear.frame(width: 38, height: 38)
 
                             Spacer()
 
@@ -197,7 +188,19 @@ struct SegmentBuilderSheet: View {
                             .accessibilityIdentifier("segmentBuilderPlacePinButton")
 
                             Spacer()
-                            Color.clear.frame(width: 38, height: 38)
+
+                            Button {
+                                showSearchSheet = true
+                            } label: {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.callout.bold())
+                                    .foregroundStyle(.white)
+                                    .frame(width: 38, height: 38)
+                                    .background(.black.opacity(0.85), in: Circle())
+                                    .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Rechercher un lieu")
                         }
                         .padding(.horizontal, 12)
                         .padding(.bottom, 10)
