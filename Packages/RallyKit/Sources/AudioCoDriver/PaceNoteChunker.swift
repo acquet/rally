@@ -12,6 +12,7 @@ public struct ChunkedPaceCall: Hashable, Sendable {
     public var fullText: String
     public var urgentShortText: String
     public var clipTokens: [String]
+    public var urgentClipTokens: [String]
     public var estimatedDurationSeconds: Double
 
     public init(
@@ -22,6 +23,7 @@ public struct ChunkedPaceCall: Hashable, Sendable {
         fullText: String,
         urgentShortText: String,
         clipTokens: [String],
+        urgentClipTokens: [String] = [],
         estimatedDurationSeconds: Double
     ) {
         self.noteIds = noteIds
@@ -31,14 +33,17 @@ public struct ChunkedPaceCall: Hashable, Sendable {
         self.fullText = fullText
         self.urgentShortText = urgentShortText
         self.clipTokens = clipTokens
+        self.urgentClipTokens = urgentClipTokens
         self.estimatedDurationSeconds = estimatedDurationSeconds
     }
 }
 
 /// Groups consecutive tight rally corners (`sur` / `et`) into natural co-driver phrases,
 /// applies verbosity filtering (`essential` / `rally` / `complete`), generates emergency
-/// short callouts for the *Too Late Guard*, and maps standard terms to audio clip tokens.
+/// short callouts for the *Too Late Guard*, and maps standard terms to studio audio clip tokens.
 public enum PaceNoteChunker {
+    private static let supportedDistanceTokens: [Int] = [40, 50, 60, 70, 80, 100, 120, 150, 200]
+
     public static func buildChunks(
         from notes: [PaceNote],
         config: CoDriverAudioConfig,
@@ -75,8 +80,20 @@ public enum PaceNoteChunker {
 
             let text = renderGroup(group, verbosity: config.verbosity, notationSystem: notationSystem, languageCode: config.languageCode)
             let urgent = renderUrgentShort(group[0], languageCode: config.languageCode)
-            let tokens = tokenizeFrenchClips(for: group)
-            let estDuration = estimateDuration(for: text, cadence: config.speechCadenceMultiplier)
+            let tokens = tokenizeFrenchClips(
+                for: group,
+                verbosity: config.verbosity,
+                notationSystem: notationSystem,
+                languageCode: config.languageCode
+            )
+            let urgentTokens = urgentClipTokens(
+                for: group[0],
+                notationSystem: notationSystem,
+                languageCode: config.languageCode
+            )
+            let estDuration = !tokens.isEmpty
+                ? max(0.55, Double(tokens.count) * 0.48 + 0.15)
+                : estimateDuration(for: text, cadence: config.speechCadenceMultiplier)
             let tightestSeverity = group.map(\.severity).min() ?? group[0].severity
             let priority = priorityFor(severity: tightestSeverity, braking: group[0].brakingLevel, blindFlags: group[0].blindFlags)
 
@@ -88,6 +105,7 @@ public enum PaceNoteChunker {
                 fullText: text,
                 urgentShortText: urgent,
                 clipTokens: tokens,
+                urgentClipTokens: urgentTokens,
                 estimatedDurationSeconds: estDuration
             ))
 
@@ -103,6 +121,32 @@ public enum PaceNoteChunker {
     }
 
     // MARK: - Verbosity Rendering
+
+    private static func prioritizedModifiers(for note: PaceNote, verbosity: VerbosityLevel) -> [CornerModifier] {
+        guard verbosity != .essential else { return [] }
+        let filtered = note.modifiers.filter { mod in
+            switch mod {
+            case .kink, .banked: return false
+            case .offCamber: return verbosity == .complete
+            case .chicane, .opens: return note.severity != .hairpin
+            default: return true
+            }
+        }
+        return Array(filtered.sorted { modifierPriorityRank($0) < modifierPriorityRank($1) }.prefix(2))
+    }
+
+    private static func nearestSupportedDistance(_ meters: Int) -> Int {
+        var best = supportedDistanceTokens[0]
+        var bestDiff = abs(meters - best)
+        for cand in supportedDistanceTokens.dropFirst() {
+            let d = abs(meters - cand)
+            if d < bestDiff {
+                bestDiff = d
+                best = cand
+            }
+        }
+        return best
+    }
 
     private static func renderGroup(
         _ group: [PaceNote],
@@ -140,53 +184,39 @@ public enum PaceNoteChunker {
                 parts.append(isFrench ? "à fond" : "flat")
             }
 
-            if verbosity != .essential {
-                // Prioritize & cap modifiers to at most 2 high-value items so calls stay crisp and punchy
-                let prioritized = note.modifiers
-                    .filter { mod in
-                        switch mod {
-                        case .kink, .banked: return false
-                        case .offCamber: return verbosity == .complete
-                        default: return true
-                        }
+            for mod in prioritizedModifiers(for: note, verbosity: verbosity) {
+                switch mod {
+                case .tightens(let to):
+                    if let to {
+                        let lbl = to == .hairpin ? (isFrench ? "épingle" : "hairpin") : "\(to.rawValue)"
+                        parts.append(isFrench ? "referme \(lbl)" : "tightens \(lbl)")
+                    } else {
+                        parts.append(isFrench ? "referme" : "tightens")
                     }
-                    .sorted { modifierPriorityRank($0) < modifierPriorityRank($1) }
-                    .prefix(2)
-
-                for mod in prioritized {
-                    switch mod {
-                    case .tightens(let to):
-                        if let to {
-                            let lbl = to == .hairpin ? (isFrench ? "épingle" : "hairpin") : "\(to.rawValue)"
-                            parts.append(isFrench ? "referme \(lbl)" : "tightens \(lbl)")
-                        } else {
-                            parts.append(isFrench ? "referme" : "tightens")
-                        }
-                    case .opens:
-                        parts.append(isFrench ? "ouvre" : "opens")
-                    case .doubleApex:
-                        parts.append("double")
-                    case .lateApex:
-                        parts.append(isFrench ? "tard" : "late")
-                    case .veryLong:
-                        parts.append(isFrench ? "très long" : "very long")
-                    case .long:
-                        parts.append("long")
-                    case .overCrest:
-                        parts.append(isFrench ? "sur crête" : "over crest")
-                    case .intoDip:
-                        parts.append(isFrench ? "compression" : "dip")
-                    case .plunge:
-                        parts.append(isFrench ? "plonge" : "drops")
-                    case .dontCut:
-                        parts.append(isFrench ? "ne pas couper" : "don't cut")
-                    case .offCamber:
-                        parts.append(isFrench ? "dévers extérieur" : "off-camber")
-                    case .chicane:
-                        parts.append("chicane")
-                    default:
-                        break
-                    }
+                case .opens:
+                    parts.append(isFrench ? "ouvre" : "opens")
+                case .doubleApex:
+                    parts.append("double")
+                case .lateApex:
+                    parts.append(isFrench ? "tard" : "late")
+                case .veryLong:
+                    parts.append(isFrench ? "très long" : "very long")
+                case .long:
+                    parts.append("long")
+                case .overCrest:
+                    parts.append(isFrench ? "sur crête" : "over crest")
+                case .intoDip:
+                    parts.append(isFrench ? "compression" : "dip")
+                case .plunge:
+                    parts.append(isFrench ? "plonge" : "drops")
+                case .dontCut:
+                    parts.append(isFrench ? "ne pas couper" : "don't cut")
+                case .offCamber:
+                    parts.append(isFrench ? "dévers extérieur" : "off-camber")
+                case .chicane:
+                    parts.append("chicane")
+                default:
+                    break
                 }
             }
 
@@ -198,7 +228,7 @@ public enum PaceNoteChunker {
 
             if note.brakingLevel == .hardBrake {
                 clause += isFrench ? ", gros frein" : ", hard brake"
-            } else if note.brakingLevel == .brake && verbosity != .essential {
+            } else if note.brakingLevel == .brake && note.severity <= .grade3 && verbosity != .essential {
                 clause += isFrench ? ", frein" : ", brake"
             } else if note.brakingLevel == .lift && note.severity <= .grade5 && verbosity != .essential {
                 clause += isFrench ? ", soulage" : ", lift"
@@ -222,11 +252,14 @@ public enum PaceNoteChunker {
                 switch conn {
                 case .into: clause += isFrench ? " sur" : " into"
                 case .and: clause += isFrench ? " et" : " and"
-                case .distance(let m): clause += isFrench ? ", \(m) mètres" : ", \(m)"
+                case .distance(let m):
+                    let snapped = nearestSupportedDistance(m)
+                    clause += isFrench ? ", \(snapped) mètres" : ", \(snapped)"
                 }
             } else if isLastInGroup && verbosity != .essential, let conn = note.connector {
-                if case .distance(let m) = conn, m >= 40 && m <= 200 {
-                    clause += isFrench ? ", \(m) mètres" : ", \(m)"
+                if case .distance(let m) = conn, m >= 40 && m <= 150 {
+                    let snapped = nearestSupportedDistance(m)
+                    clause += isFrench ? ", \(snapped) mètres" : ", \(snapped)"
                 }
             }
             segments.append(clause)
@@ -259,6 +292,23 @@ public enum PaceNoteChunker {
         return "\(dir) \(note.notationValue) !"
     }
 
+    private static func urgentClipTokens(
+        for note: PaceNote,
+        notationSystem: NotationSystem,
+        languageCode: String
+    ) -> [String] {
+        guard !languageCode.lowercased().hasPrefix("en"),
+              notationSystem == .sixToOne,
+              !note.isManuallyEdited else {
+            return []
+        }
+        let dir = note.direction == .left ? "gauche" : "droite"
+        if note.severity == .hairpin {
+            return ["epingle_\(dir)"]
+        }
+        return ["\(dir)_\(note.severity.rawValue)"]
+    }
+
     private static func priorityFor(
         severity: CornerSeverity,
         braking: BrakingLevel,
@@ -273,24 +323,102 @@ public enum PaceNoteChunker {
         return .p2Standard
     }
 
-    private static func tokenizeFrenchClips(for group: [PaceNote]) -> [String] {
+    private static func tokenizeFrenchClips(
+        for group: [PaceNote],
+        verbosity: VerbosityLevel,
+        notationSystem: NotationSystem,
+        languageCode: String
+    ) -> [String] {
+        guard !languageCode.lowercased().hasPrefix("en"),
+              notationSystem == .sixToOne else {
+            return []
+        }
+
         var tokens: [String] = []
-        for note in group {
-            if note.isManuallyEdited { return [] } // fall back to TTS for free-form manual edits
+        for (offset, note) in group.enumerated() {
+            if note.isManuallyEdited { return [] }
+            let isLastInGroup = (offset == group.count - 1)
             let dir = note.direction == .left ? "gauche" : "droite"
+
             if note.severity == .hairpin {
                 tokens.append("epingle_\(dir)")
             } else {
                 tokens.append("\(dir)_\(note.severity.rawValue)")
             }
+
+            if note.severity == .grade6
+                && note.brakingLevel == .none
+                && verbosity != .essential
+                && !note.modifiers.contains(.dontCut)
+                && note.hazards.isEmpty {
+                tokens.append("a_fond")
+            }
+
+            for mod in prioritizedModifiers(for: note, verbosity: verbosity) {
+                switch mod {
+                case .tightens(let to):
+                    if let to {
+                        switch to {
+                        case .hairpin: tokens.append("referme_epingle")
+                        case .grade1: tokens.append("referme_1")
+                        case .grade2: tokens.append("referme_2")
+                        case .grade3: tokens.append("referme_3")
+                        case .grade4: tokens.append("referme_4")
+                        default: tokens.append("referme")
+                        }
+                    } else {
+                        tokens.append("referme")
+                    }
+                case .opens: tokens.append("ouvre")
+                case .doubleApex: tokens.append("double")
+                case .lateApex: tokens.append("tard")
+                case .veryLong: tokens.append("tres_long")
+                case .long: tokens.append("long")
+                case .overCrest: tokens.append("sur_crete")
+                case .intoDip: tokens.append("compression")
+                case .plunge: tokens.append("plonge")
+                case .dontCut: tokens.append("ne_pas_couper")
+                case .chicane: tokens.append("chicane")
+                case .offCamber: return [] // fall back to TTS for rare modifier
+                default: break
+                }
+            }
+
             if note.brakingLevel == .hardBrake {
                 tokens.append("gros_frein")
+            } else if note.brakingLevel == .brake && note.severity <= .grade3 && verbosity != .essential {
+                tokens.append("frein")
+            } else if note.brakingLevel == .lift && note.severity <= .grade5 && verbosity != .essential {
+                tokens.append("soulage")
             }
-            if let conn = note.connector {
+
+            if verbosity == .complete && !note.blindFlags.isEmpty {
+                return [] // fall back to TTS for blind corner verbose wording
+            }
+
+            if let topHazard = note.hazards.max(by: { $0.severity < $1.severity }) {
+                let shouldSpeak = (verbosity == .complete)
+                    || (verbosity == .rally && topHazard.severity >= .medium)
+                    || (verbosity == .essential && topHazard.severity >= .high)
+                if shouldSpeak && topHazard.type != .crest && topHazard.type != .dip && topHazard.type != .steepDrop {
+                    switch topHazard.type {
+                    case .bump: tokens.append(contentsOf: ["attention", "bosse"])
+                    case .speedBump: tokens.append(contentsOf: ["attention", "dos_dane"])
+                    case .gravel: tokens.append(contentsOf: ["attention", "gravier"])
+                    default: return [] // unmapped hazard text -> fall back to TTS
+                    }
+                }
+            }
+
+            if !isLastInGroup, let conn = note.connector {
                 switch conn {
                 case .into: tokens.append("sur")
                 case .and: tokens.append("et")
-                case .distance(let m): tokens.append("dist_\(m)")
+                case .distance(let m): tokens.append("dist_\(nearestSupportedDistance(m))")
+                }
+            } else if isLastInGroup && verbosity != .essential, let conn = note.connector {
+                if case .distance(let m) = conn, m >= 40 && m <= 150 {
+                    tokens.append("dist_\(nearestSupportedDistance(m))")
                 }
             }
         }

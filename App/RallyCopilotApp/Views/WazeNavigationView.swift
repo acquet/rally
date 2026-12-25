@@ -132,7 +132,7 @@ struct WazeNavigationView: View {
             guard isHeadingUpLocked else { return }
             while !Task.isCancelled && isHeadingUpLocked {
                 tickSmoothedCamera()
-                try? await Task.sleep(nanoseconds: 33_333_333) // ~30 fps critically-damped smoother
+                try? await Task.sleep(nanoseconds: 50_000_000) // ~20 fps matching EKF smoothly
             }
         }
         .onChange(of: appState.displayCoordinate) { _, newCoord in
@@ -196,14 +196,9 @@ struct WazeNavigationView: View {
                 UserAnnotation()
             }
 
-            // Free Ride Live Forward Horizon & Severity-Colored Curves
-            if appState.navigationPhase == .freeRide,
-               appState.freeRideHorizonSamples.count >= 2 {
-                let frCoords = appState.freeRideHorizonSamples.map {
-                    CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
-                }
-                let frChunks = chunkedCoordinates(frCoords, chunkSize: 180)
-                ForEach(Array(frChunks.enumerated()), id: \.offset) { _, chunk in
+            // Free Ride Live Forward Horizon & Severity-Colored Curves (precomputed at ~1 Hz)
+            if appState.navigationPhase == .freeRide {
+                ForEach(Array(appState.freeRideRouteChunks.enumerated()), id: \.offset) { _, chunk in
                     if chunk.count >= 2 {
                         MapPolyline(coordinates: chunk)
                             .stroke(
@@ -213,12 +208,11 @@ struct WazeNavigationView: View {
                     }
                 }
                 if appState.hudConfig.showCornerSeverityColors {
-                    ForEach(appState.freeRidePaceNotes) { note in
-                        let segCoords = cornerCoordinates(for: note, in: appState.freeRideHorizonSamples)
-                        if segCoords.count >= 2 {
-                            MapPolyline(coordinates: segCoords)
+                    ForEach(appState.freeRideCornerOverlays) { overlay in
+                        if overlay.coordinates.count >= 2 {
+                            MapPolyline(coordinates: overlay.coordinates)
                                 .stroke(
-                                    RallyTheme.color(for: note.severity),
+                                    RallyTheme.color(for: overlay.severity),
                                     style: StrokeStyle(lineWidth: 7.5, lineCap: .round, lineJoin: .round)
                                 )
                         }
@@ -226,10 +220,12 @@ struct WazeNavigationView: View {
                 }
             }
 
-            // Active Route Polyline & Severity-Colored Corners (chunked to prevent MapKit decimation on long routes!)
+            // Active Route Polyline & Severity-Colored Corners (precomputed once / windowed every 140 m!)
             if (appState.navigationPhase == .previewingRoute || appState.navigationPhase == .navigating),
                let pkg = appState.activePackage, pkg.samples.count >= 2 {
-                let chunks = activeRoutePolylineChunks(for: pkg)
+                let chunks = appState.navigationPhase == .navigating
+                    ? appState.visibleNavRouteChunks
+                    : appState.previewRouteChunks
                 ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
                     if chunk.count >= 2 {
                         MapPolyline(coordinates: chunk)
@@ -241,12 +237,14 @@ struct WazeNavigationView: View {
                 }
 
                 if appState.hudConfig.showCornerSeverityColors {
-                    ForEach(visiblePaceNotes(for: pkg)) { note in
-                        let segCoords = cornerCoordinates(for: note, in: pkg.samples)
-                        if segCoords.count >= 2 {
-                            MapPolyline(coordinates: segCoords)
+                    let overlays = appState.navigationPhase == .navigating
+                        ? appState.visibleNavCornerOverlays
+                        : appState.allRouteCornerOverlays
+                    ForEach(overlays) { overlay in
+                        if overlay.coordinates.count >= 2 {
+                            MapPolyline(coordinates: overlay.coordinates)
                                 .stroke(
-                                    RallyTheme.color(for: note.severity),
+                                    RallyTheme.color(for: overlay.severity),
                                     style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round)
                                 )
                         }
@@ -396,9 +394,13 @@ struct WazeNavigationView: View {
         .mapStyle(resolvedMapStyle)
         .mapControls { }
         .onMapCameraChange(frequency: .continuous) { context in
-            let c = context.region.center
-            mapCenterCoordinate = GeoCoordinate(latitude: c.latitude, longitude: c.longitude)
-            mapCameraHeading = context.camera.heading
+            if appState.navigationPhase == .pickingOnMap {
+                let c = context.region.center
+                mapCenterCoordinate = GeoCoordinate(latitude: c.latitude, longitude: c.longitude)
+            }
+            if !isHeadingUpLocked && abs(context.camera.heading - mapCameraHeading) >= 1.5 {
+                mapCameraHeading = context.camera.heading
+            }
         }
         .onChange(of: cameraPosition) { _, newPos in
             if newPos.positionedByUser {

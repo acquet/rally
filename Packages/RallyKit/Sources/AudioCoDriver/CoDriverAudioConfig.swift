@@ -47,15 +47,18 @@ public struct CoDriverAudioConfig: Codable, Hashable, Sendable {
     public var languageCode: String
     /// Speech rate multiplier (1.0 = normal rally pace ~2.6 words/s).
     public var speechCadenceMultiplier: Double
+    /// When false (default), silences GPS turn-by-turn street names so only pure rally calls speak.
+    public var speakTurnByTurnInstructions: Bool
 
     public init(
-        reactionTimeSeconds: Double = 2.6,
+        reactionTimeSeconds: Double = 1.6,
         bluetoothLatencySeconds: Double = 0.25,
         anticipationBrakeDecelMPS2: Double = 6.5,
         verbosity: VerbosityLevel = .rally,
         drivingMode: DrivingDisplayMode = .openRoad,
         languageCode: String = "fr",
-        speechCadenceMultiplier: Double = 1.0
+        speechCadenceMultiplier: Double = 1.0,
+        speakTurnByTurnInstructions: Bool = false
     ) {
         self.reactionTimeSeconds = min(6.0, max(0.8, reactionTimeSeconds))
         self.bluetoothLatencySeconds = min(0.6, max(0.0, bluetoothLatencySeconds))
@@ -64,6 +67,7 @@ public struct CoDriverAudioConfig: Codable, Hashable, Sendable {
         self.drivingMode = drivingMode
         self.languageCode = languageCode
         self.speechCadenceMultiplier = min(1.5, max(0.7, speechCadenceMultiplier))
+        self.speakTurnByTurnInstructions = speakTurnByTurnInstructions
     }
 
     public static let `default` = CoDriverAudioConfig()
@@ -77,7 +81,7 @@ public struct CoDriverAudioConfig: Codable, Hashable, Sendable {
     ) -> Double {
         let brakingDist = max(0.0, v * v - vc * vc) / (2.0 * anticipationBrakeDecelMPS2)
         let leadDist = v * (reactionTimeSeconds + tSpeech + bluetoothLatencySeconds)
-        return min(340.0, max(20.0, brakingDist + leadDist))
+        return min(260.0, max(22.0, brakingDist + leadDist))
     }
 }
 
@@ -124,6 +128,15 @@ public struct SpokenAnnouncement: Hashable, Sendable, Identifiable {
 
 /// Platform-agnostic audio speaker sink implemented on iOS via `AVAudioEngine` + `AVSpeechSynthesizer`.
 public protocol CoDriverSpeechOutput: Sendable {
+    var reportsPlaybackState: Bool { get }
+    var isSpeaking: Bool { get async }
     func speak(_ announcement: SpokenAnnouncement, interruptCurrent: Bool) async
     func stopAll() async
+}
+
+public extension CoDriverSpeechOutput {
+    var reportsPlaybackState: Bool { false }
+    var isSpeaking: Bool {
+        get async { false }
+    }
 }

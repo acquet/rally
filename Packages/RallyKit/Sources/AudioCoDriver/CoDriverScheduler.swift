@@ -23,7 +23,21 @@ public actor CoDriverScheduler {
     private var spokenNavPreWarnIds: Set<UUID> = []
     private var spokenNavActionIds: Set<UUID> = []
 
+    private enum MarkAction {
+        case chunk([UUID])
+        case hazard(UUID)
+        case navPreWarn(UUID)
+        case navAction(UUID)
+        case none
+    }
+
+    private struct CandidateEntry {
+        let announcement: SpokenAnnouncement
+        let markAction: MarkAction
+    }
+
     private var activeAnnouncementPriority: AudioPriority?
+    private var activeSpeechStartTime: Date = .distantPast
     private var activeSpeechEndTime: Date = .distantPast
     public private(set) var lastSpokenAnnouncement: SpokenAnnouncement?
 
@@ -46,10 +60,12 @@ public actor CoDriverScheduler {
         _ package: EnrichedRoutePackage,
         notationSystem: NotationSystem = .sixToOne
     ) {
-        let filteredNotes = Self.suppressNotesCollidingWithIntersections(
-            notes: package.paceNotes,
-            steps: package.navigationSteps
-        )
+        let filteredNotes = config.speakTurnByTurnInstructions
+            ? Self.suppressNotesCollidingWithIntersections(
+                notes: package.paceNotes,
+                steps: package.navigationSteps
+            )
+            : package.paceNotes
         self.chunks = PaceNoteChunker.buildChunks(
             from: filteredNotes,
             config: config,
@@ -65,6 +81,7 @@ public actor CoDriverScheduler {
         self.spokenNavActionIds.removeAll()
         self.waypointEngine.resetCooldowns()
         self.activeAnnouncementPriority = nil
+        self.activeSpeechStartTime = .distantPast
         self.activeSpeechEndTime = .distantPast
         self.lastSpokenAnnouncement = nil
     }
@@ -73,7 +90,7 @@ public actor CoDriverScheduler {
     /// and the active speech timer so calls never talk over each other.
     @discardableResult
     public func speakDirect(_ announcement: SpokenAnnouncement, now: Date = Date()) async -> SpokenAnnouncement? {
-        let isCurrentlySpeaking = now < activeSpeechEndTime
+        let isCurrentlySpeaking = await evaluateIsCurrentlySpeaking(now: now)
         if !isCurrentlySpeaking {
             activeAnnouncementPriority = nil
         }
@@ -83,6 +100,7 @@ public actor CoDriverScheduler {
                 return nil
             }
             activeAnnouncementPriority = announcement.priority
+            activeSpeechStartTime = now
             activeSpeechEndTime = now.addingTimeInterval(announcement.estimatedDurationSeconds)
             lastSpokenAnnouncement = announcement
             await output.speak(announcement, interruptCurrent: true)
@@ -90,10 +108,19 @@ public actor CoDriverScheduler {
         }
 
         activeAnnouncementPriority = announcement.priority
+        activeSpeechStartTime = now
         activeSpeechEndTime = now.addingTimeInterval(announcement.estimatedDurationSeconds)
         lastSpokenAnnouncement = announcement
         await output.speak(announcement, interruptCurrent: false)
         return announcement
+    }
+
+    private func evaluateIsCurrentlySpeaking(now: Date) async -> Bool {
+        if output.reportsPlaybackState {
+            let outputBusy = await output.isSpeaking
+            return (now < activeSpeechEndTime) && (outputBusy || now.timeIntervalSince(activeSpeechStartTime) < 0.35)
+        }
+        return now < activeSpeechEndTime
     }
 
     /// Filters out auto-generated pace notes whose span overlaps a major turn-by-turn intersection
@@ -134,6 +161,7 @@ public actor CoDriverScheduler {
         spokenNavActionIds.removeAll()
         waypointEngine.resetCooldowns()
         activeAnnouncementPriority = nil
+        activeSpeechStartTime = .distantPast
         activeSpeechEndTime = .distantPast
         lastSpokenAnnouncement = nil
         await output.stopAll()
@@ -141,18 +169,19 @@ public actor CoDriverScheduler {
 
     /// Evaluates the live vehicle pose, triggers any due pace notes, hazards, or custom waypoints,
     /// applies the Too Late Guard & priority preemption, and returns the spoken announcement if fired.
+    /// Candidates are NEVER marked spoken until actually dispatched so no call is silently dropped.
     @discardableResult
     public func tick(
         pose: VehiclePoseSnapshot,
         globalWaypoints: [CustomCallWaypoint] = []
     ) async -> SpokenAnnouncement? {
         let now = pose.timestamp
-        let isCurrentlySpeaking = now < activeSpeechEndTime
+        let isCurrentlySpeaking = await evaluateIsCurrentlySpeaking(now: now)
         if !isCurrentlySpeaking {
             activeAnnouncementPriority = nil
         }
 
-        var candidates: [SpokenAnnouncement] = []
+        var candidates: [CandidateEntry] = []
 
         // 1. Evaluate Custom Geo-Triggered Waypoint Calls (route + global library)
         let allWaypoints = routeCustomWaypoints + globalWaypoints
@@ -165,15 +194,18 @@ public actor CoDriverScheduler {
                 case .normal: .p2Standard
                 }
                 let dur = item.call.estimatedSpeechDurationSeconds
-                candidates.append(SpokenAnnouncement(
-                    priority: prio,
-                    text: item.call.spokenText,
-                    urgentShortText: item.call.spokenText,
-                    clipTokens: [],
-                    estimatedDurationSeconds: dur,
-                    wasCompressedForUrgency: false,
-                    isCustomWaypointCall: true,
-                    featureDistanceS: (pose.matchedRouteDistanceS ?? 0.0) + item.distanceAheadMeters
+                candidates.append(CandidateEntry(
+                    announcement: SpokenAnnouncement(
+                        priority: prio,
+                        text: item.call.spokenText,
+                        urgentShortText: item.call.spokenText,
+                        clipTokens: [],
+                        estimatedDurationSeconds: dur,
+                        wasCompressedForUrgency: false,
+                        isCustomWaypointCall: true,
+                        featureDistanceS: (pose.matchedRouteDistanceS ?? 0.0) + item.distanceAheadMeters
+                    ),
+                    markAction: .none
                 ))
             }
         }
@@ -196,28 +228,29 @@ public actor CoDriverScheduler {
                 )
 
                 if distAhead <= requiredDist {
-                    // Check Too Late Guard: if remaining time to feature < full speech duration + 0.65 s
-                    // and car is moving briskly (> 8 m/s), compress immediately to short urgent call!
                     let timeRemaining = pose.speedMPS > 1.0 ? (distAhead / pose.speedMPS) : 99.0
                     let needCompression = pose.speedMPS > 8.0
                         && timeRemaining < (chunk.estimatedDurationSeconds + 0.65)
                         && chunk.urgentShortText.count < chunk.fullText.count
 
                     let chosenText = needCompression ? chunk.urgentShortText : chunk.fullText
+                    let chosenTokens = needCompression ? chunk.urgentClipTokens : chunk.clipTokens
                     let chosenDur = needCompression
-                        ? PaceNoteChunker.estimateDuration(for: chunk.urgentShortText, cadence: config.speechCadenceMultiplier * 1.15)
+                        ? (!chosenTokens.isEmpty ? 0.65 : PaceNoteChunker.estimateDuration(for: chunk.urgentShortText, cadence: config.speechCadenceMultiplier * 1.15))
                         : chunk.estimatedDurationSeconds
 
-                    chunk.noteIds.forEach { spokenChunkNoteIds.insert($0) }
-                    candidates.append(SpokenAnnouncement(
-                        priority: needCompression ? max(chunk.priority, .p1TightCorner) : chunk.priority,
-                        text: chosenText,
-                        urgentShortText: chunk.urgentShortText,
-                        clipTokens: needCompression ? [] : chunk.clipTokens,
-                        estimatedDurationSeconds: chosenDur,
-                        wasCompressedForUrgency: needCompression,
-                        isCustomWaypointCall: false,
-                        featureDistanceS: chunk.featureStartS
+                    candidates.append(CandidateEntry(
+                        announcement: SpokenAnnouncement(
+                            priority: needCompression ? max(chunk.priority, .p1TightCorner) : chunk.priority,
+                            text: chosenText,
+                            urgentShortText: chunk.urgentShortText,
+                            clipTokens: chosenTokens,
+                            estimatedDurationSeconds: chosenDur,
+                            wasCompressedForUrgency: needCompression,
+                            isCustomWaypointCall: false,
+                            featureDistanceS: chunk.featureStartS
+                        ),
+                        markAction: .chunk(chunk.noteIds)
                     ))
                 }
             }
@@ -238,56 +271,77 @@ public actor CoDriverScheduler {
                     speechDurationSeconds: dur
                 )
                 if distAhead <= reqDist {
-                    spokenHazardIds.insert(hz.id)
                     let prio: AudioPriority = hz.severity >= .high ? .p0Critical : (hz.severity == .medium ? .p1TightCorner : .p2Standard)
-                    candidates.append(SpokenAnnouncement(
-                        priority: prio,
-                        text: text,
-                        urgentShortText: text,
-                        estimatedDurationSeconds: dur,
-                        isCustomWaypointCall: false,
-                        featureDistanceS: hz.s
+                    let hzTokens: [String] = switch hz.type {
+                    case .bump: ["attention", "bosse"]
+                    case .speedBump: ["attention", "dos_dane"]
+                    case .gravel: ["attention", "gravier"]
+                    default: []
+                    }
+                    candidates.append(CandidateEntry(
+                        announcement: SpokenAnnouncement(
+                            priority: prio,
+                            text: text,
+                            urgentShortText: text,
+                            clipTokens: hzTokens,
+                            estimatedDurationSeconds: dur,
+                            isCustomWaypointCall: false,
+                            featureDistanceS: hz.s
+                        ),
+                        markAction: .hazard(hz.id)
                     ))
                 }
             }
-            // 4. Evaluate Turn-by-Turn GPS Navigation instructions (pre-warning ~220 m + action ~55 m)
-            for step in navigationSteps where step.maneuver != .depart {
-                let distAhead = step.distanceS - currentS
-                if distAhead < -15.0 {
-                    spokenNavPreWarnIds.insert(step.id)
-                    spokenNavActionIds.insert(step.id)
-                    continue
-                }
 
-                let actionDist = max(45.0, min(95.0, pose.speedMPS * 3.5))
-                let preWarnDist = max(180.0, min(320.0, pose.speedMPS * 10.0))
+            // 4. Evaluate Turn-by-Turn GPS Navigation instructions ONLY when explicitly enabled
+            if config.speakTurnByTurnInstructions {
+                for step in navigationSteps {
+                    switch step.maneuver {
+                    case .depart, .straight, .keepLeft, .keepRight:
+                        continue
+                    default:
+                        break
+                    }
+                    let distAhead = step.distanceS - currentS
+                    if distAhead < -15.0 {
+                        spokenNavPreWarnIds.insert(step.id)
+                        spokenNavActionIds.insert(step.id)
+                        continue
+                    }
 
-                if !spokenNavActionIds.contains(step.id) && distAhead <= actionDist {
-                    spokenNavActionIds.insert(step.id)
-                    spokenNavPreWarnIds.insert(step.id)
-                    let text = step.instructionText
-                    let dur = PaceNoteChunker.estimateDuration(for: text, cadence: config.speechCadenceMultiplier)
-                    candidates.append(SpokenAnnouncement(
-                        priority: .p1TightCorner,
-                        text: text,
-                        urgentShortText: text,
-                        estimatedDurationSeconds: dur,
-                        isCustomWaypointCall: false,
-                        featureDistanceS: step.distanceS
-                    ))
-                } else if !spokenNavPreWarnIds.contains(step.id) && distAhead <= preWarnDist && distAhead > actionDist + 60.0 {
-                    spokenNavPreWarnIds.insert(step.id)
-                    let rounded = max(100, Int((distAhead / 50.0).rounded()) * 50)
-                    let text = "Dans \(rounded) mètres, \(step.instructionText.prefix(1).lowercased() + step.instructionText.dropFirst())"
-                    let dur = PaceNoteChunker.estimateDuration(for: text, cadence: config.speechCadenceMultiplier)
-                    candidates.append(SpokenAnnouncement(
-                        priority: .p2Standard,
-                        text: text,
-                        urgentShortText: step.instructionText,
-                        estimatedDurationSeconds: dur,
-                        isCustomWaypointCall: false,
-                        featureDistanceS: step.distanceS
-                    ))
+                    let actionDist = max(45.0, min(95.0, pose.speedMPS * 3.5))
+                    let preWarnDist = max(180.0, min(320.0, pose.speedMPS * 10.0))
+
+                    if !spokenNavActionIds.contains(step.id) && distAhead <= actionDist {
+                        let text = step.instructionText
+                        let dur = PaceNoteChunker.estimateDuration(for: text, cadence: config.speechCadenceMultiplier)
+                        candidates.append(CandidateEntry(
+                            announcement: SpokenAnnouncement(
+                                priority: .p1TightCorner,
+                                text: text,
+                                urgentShortText: text,
+                                estimatedDurationSeconds: dur,
+                                isCustomWaypointCall: false,
+                                featureDistanceS: step.distanceS
+                            ),
+                            markAction: .navAction(step.id)
+                        ))
+                    } else if !spokenNavPreWarnIds.contains(step.id) && distAhead <= preWarnDist && distAhead > actionDist + 60.0 {
+                        let rounded = max(100, Int((distAhead / 50.0).rounded()) * 50)
+                        let text = "Dans \(rounded) mètres, \(step.instructionText.prefix(1).lowercased() + step.instructionText.dropFirst())"
+                        let dur = PaceNoteChunker.estimateDuration(for: text, cadence: config.speechCadenceMultiplier)
+                        candidates.append(CandidateEntry(
+                            announcement: SpokenAnnouncement(
+                                priority: .p2Standard,
+                                text: text,
+                                urgentShortText: step.instructionText,
+                                estimatedDurationSeconds: dur,
+                                isCustomWaypointCall: false,
+                                featureDistanceS: step.distanceS
+                            ),
+                            markAction: .navPreWarn(step.id)
+                        ))
+                    }
                 }
             }
         }
@@ -296,29 +350,50 @@ public actor CoDriverScheduler {
 
         // Select highest-priority candidate (tie-break by closest upcoming feature)
         candidates.sort { lhs, rhs in
-            if lhs.priority != rhs.priority {
-                return lhs.priority > rhs.priority
+            if lhs.announcement.priority != rhs.announcement.priority {
+                return lhs.announcement.priority > rhs.announcement.priority
             }
-            return lhs.featureDistanceS < rhs.featureDistanceS
+            return lhs.announcement.featureDistanceS < rhs.announcement.featureDistanceS
         }
         let chosen = candidates[0]
 
-        // Preemption logic: if currently speaking, only interrupt if incoming priority is strictly higher
+        // Preemption logic: if currently speaking, only interrupt if incoming priority is strictly higher.
+        // Do NOT mark `chosen` as spoken when deferred so it fires cleanly once the current call finishes!
         if isCurrentlySpeaking, let activePrio = activeAnnouncementPriority {
-            if chosen.priority <= activePrio {
+            if chosen.announcement.priority <= activePrio {
                 return nil
             }
-            activeAnnouncementPriority = chosen.priority
-            activeSpeechEndTime = now.addingTimeInterval(chosen.estimatedDurationSeconds)
-            lastSpokenAnnouncement = chosen
-            await output.speak(chosen, interruptCurrent: true)
-            return chosen
+            applyMarkAction(chosen.markAction)
+            activeAnnouncementPriority = chosen.announcement.priority
+            activeSpeechStartTime = now
+            activeSpeechEndTime = now.addingTimeInterval(chosen.announcement.estimatedDurationSeconds)
+            lastSpokenAnnouncement = chosen.announcement
+            await output.speak(chosen.announcement, interruptCurrent: true)
+            return chosen.announcement
         }
 
-        activeAnnouncementPriority = chosen.priority
-        activeSpeechEndTime = now.addingTimeInterval(chosen.estimatedDurationSeconds)
-        lastSpokenAnnouncement = chosen
-        await output.speak(chosen, interruptCurrent: false)
-        return chosen
+        applyMarkAction(chosen.markAction)
+        activeAnnouncementPriority = chosen.announcement.priority
+        activeSpeechStartTime = now
+        activeSpeechEndTime = now.addingTimeInterval(chosen.announcement.estimatedDurationSeconds)
+        lastSpokenAnnouncement = chosen.announcement
+        await output.speak(chosen.announcement, interruptCurrent: false)
+        return chosen.announcement
+    }
+
+    private func applyMarkAction(_ action: MarkAction) {
+        switch action {
+        case .chunk(let ids):
+            ids.forEach { spokenChunkNoteIds.insert($0) }
+        case .hazard(let id):
+            spokenHazardIds.insert(id)
+        case .navPreWarn(let id):
+            spokenNavPreWarnIds.insert(id)
+        case .navAction(let id):
+            spokenNavActionIds.insert(id)
+            spokenNavPreWarnIds.insert(id)
+        case .none:
+            break
+        }
     }
 }

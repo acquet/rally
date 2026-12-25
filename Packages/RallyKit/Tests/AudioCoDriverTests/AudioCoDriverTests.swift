@@ -131,7 +131,10 @@ final class AudioCoDriverTests: XCTestCase {
 
     func testSchedulerSuppressesPaceNotesCollidingWithTurnByTurnIntersection() async {
         let sink = RecordingSpeechOutput()
-        let scheduler = CoDriverScheduler(config: .default, output: sink)
+        let scheduler = CoDriverScheduler(
+            config: CoDriverAudioConfig(speakTurnByTurnInstructions: true),
+            output: sink
+        )
         let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
 
         let collidingNote = PaceNote(
@@ -200,5 +203,143 @@ final class AudioCoDriverTests: XCTestCase {
         XCTAssertTrue(chunks[1].fullText.contains("tard"), "2nd highest-priority modifier must stay: \(chunks[1].fullText)")
         XCTAssertFalse(chunks[1].fullText.contains("ne pas couper"), "Lower-priority 5th modifier should be capped out: \(chunks[1].fullText)")
         XCTAssertFalse(chunks[1].fullText.contains("240 mètres"), "Trailing distances > 200 m should be suppressed: \(chunks[1].fullText)")
+    }
+
+    func testDefaultSchedulerSilencesTurnByTurnStreetNamesAndSpeaksOnlyRallyCalls() async {
+        let sink = RecordingSpeechOutput()
+        let scheduler = CoDriverScheduler(config: .default, output: sink)
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+
+        let stayStep = NavigationStep(
+            distanceS: 100.0,
+            maneuver: .keepRight,
+            instructionText: "Restez sur la D337 pour aller sur la route de Spinoza",
+            lengthMeters: 400.0,
+            coordinate: origin
+        )
+        let turnStep = NavigationStep(
+            distanceS: 120.0,
+            maneuver: .turnLeft,
+            instructionText: "Tournez à gauche sur Avenue du Port",
+            lengthMeters: 200.0,
+            coordinate: origin
+        )
+        let cornerNote = PaceNote(
+            distanceStart: 122, distanceApex: 135, distanceEnd: 150,
+            direction: .left, severity: .grade3, notationValue: "3",
+            minRadius: 42, effectiveRadius: 45, totalAngleDegrees: 75, arcLength: 28,
+            targetSpeedMPS: 16.0, entrySpeedMPS: 22.0, brakingLevel: .brake
+        )
+        let pkg = EnrichedRoutePackage(
+            name: "Pure Rally Test",
+            origin: origin,
+            totalLengthMeters: 300.0,
+            vehicleProfileId: VehicleProfile.sportRoadCar.id,
+            gripProfileId: GripProfile.dryAsphalt.id,
+            samples: [],
+            paceNotes: [cornerNote],
+            hazards: [],
+            navigationSteps: [stayStep, turnStep],
+            speedProfile: [],
+            sourceStatuses: []
+        )
+
+        await scheduler.loadRoute(pkg)
+        let t0 = Date(timeIntervalSince1970: 5_000_000)
+        let fired = await scheduler.tick(pose: VehiclePoseSnapshot(
+            coordinate: origin,
+            headingDegrees: 0,
+            speedMPS: 16.0,
+            matchedRouteDistanceS: 75.0,
+            timestamp: t0
+        ))
+        XCTAssertNotNil(fired)
+        XCTAssertTrue(fired?.text.contains("Gauche 3") == true, "Expected pure rally call, got: \(fired?.text ?? "nil")")
+        XCTAssertFalse(fired?.text.contains("Spinoza") == true)
+        XCTAssertFalse(fired?.text.contains("Tournez") == true)
+    }
+
+    func testSchedulerNeverDropsPendingCallWhileBusySpeaking() async {
+        let sink = RecordingSpeechOutput()
+        let scheduler = CoDriverScheduler(config: .default, output: sink)
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+
+        let note1 = PaceNote(
+            distanceStart: 80, distanceApex: 95, distanceEnd: 110,
+            direction: .right, severity: .grade3, notationValue: "3",
+            minRadius: 42, effectiveRadius: 44, totalAngleDegrees: 70, arcLength: 30,
+            targetSpeedMPS: 16.0, entrySpeedMPS: 20.0, brakingLevel: .brake
+        )
+        let note2 = PaceNote(
+            distanceStart: 160, distanceApex: 175, distanceEnd: 190,
+            direction: .left, severity: .grade3, notationValue: "3",
+            minRadius: 42, effectiveRadius: 44, totalAngleDegrees: 70, arcLength: 30,
+            targetSpeedMPS: 16.0, entrySpeedMPS: 20.0, brakingLevel: .brake
+        )
+        let pkg = EnrichedRoutePackage(
+            name: "No Drop Test",
+            origin: origin,
+            totalLengthMeters: 300.0,
+            vehicleProfileId: VehicleProfile.sportRoadCar.id,
+            gripProfileId: GripProfile.dryAsphalt.id,
+            samples: [],
+            paceNotes: [note1, note2],
+            hazards: [],
+            speedProfile: [],
+            sourceStatuses: []
+        )
+
+        await scheduler.loadRoute(pkg)
+        let t0 = Date(timeIntervalSince1970: 6_000_000)
+
+        // Call #1 fires at s = 50 m
+        let first = await scheduler.tick(pose: VehiclePoseSnapshot(
+            coordinate: origin, headingDegrees: 0, speedMPS: 16.0, matchedRouteDistanceS: 50.0, timestamp: t0
+        ))
+        XCTAssertNotNil(first)
+        XCTAssertTrue(first?.text.contains("Droite 3") == true)
+
+        // 0.4 s later, Call #2 enters range while Call #1 is still playing (same priority) -> deferred, NOT dropped
+        let deferred = await scheduler.tick(pose: VehiclePoseSnapshot(
+            coordinate: origin, headingDegrees: 0, speedMPS: 16.0, matchedRouteDistanceS: 120.0, timestamp: t0.addingTimeInterval(0.4)
+        ))
+        XCTAssertNil(deferred)
+
+        // After Call #1 finishes (t0 + 4.0 s), Call #2 MUST fire cleanly!
+        let second = await scheduler.tick(pose: VehiclePoseSnapshot(
+            coordinate: origin, headingDegrees: 0, speedMPS: 16.0, matchedRouteDistanceS: 130.0, timestamp: t0.addingTimeInterval(4.0)
+        ))
+        XCTAssertNotNil(second, "Deferred call must NOT be dropped while speaker was busy")
+        XCTAssertTrue(second?.text.contains("Gauche 3") == true)
+    }
+
+    func testChunkerEmitsCompleteFrenchStudioClipTokens() {
+        let note1 = PaceNote(
+            distanceStart: 100, distanceApex: 130, distanceEnd: 160,
+            direction: .right, severity: .grade4, notationValue: "4",
+            modifiers: [.long],
+            distanceToNext: 10, connector: .into,
+            minRadius: 65, effectiveRadius: 68, totalAngleDegrees: 65, arcLength: 60,
+            targetSpeedMPS: 22.0, entrySpeedMPS: 22.0
+        )
+        let note2 = PaceNote(
+            distanceStart: 170, distanceApex: 195, distanceEnd: 220,
+            direction: .left, severity: .grade3, notationValue: "3",
+            modifiers: [.tightens(to: .grade2)],
+            minRadius: 42, effectiveRadius: 44, totalAngleDegrees: 80, arcLength: 50,
+            targetSpeedMPS: 15.0, entrySpeedMPS: 24.0, brakingLevel: .hardBrake
+        )
+        let flat6 = PaceNote(
+            distanceStart: 300, distanceApex: 330, distanceEnd: 360,
+            direction: .right, severity: .grade6, notationValue: "6",
+            minRadius: 170, effectiveRadius: 175, totalAngleDegrees: 25, arcLength: 60,
+            targetSpeedMPS: 36.0, entrySpeedMPS: 36.0, brakingLevel: .none
+        )
+
+        let chunks = PaceNoteChunker.buildChunks(from: [note1, note2, flat6], config: .default)
+        XCTAssertEqual(chunks.count, 2)
+        XCTAssertEqual(chunks[0].clipTokens, ["droite_4", "long", "sur", "gauche_3", "referme_2", "gros_frein"])
+        XCTAssertEqual(chunks[0].urgentClipTokens, ["droite_4"])
+        XCTAssertEqual(chunks[1].clipTokens, ["droite_6", "a_fond"])
     }
 }

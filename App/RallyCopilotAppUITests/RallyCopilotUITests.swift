@@ -70,16 +70,17 @@ final class RallyCopilotUITests: XCTestCase {
         stopButton.tap()
         XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0))
 
-        // 5. Settings (scroll down to verify Intercom Chime toggle visually)
+        // 5. Settings (verify Studio Neural Voice, GPS street-name mute toggle & Intercom Chime)
         let settingsBtn = app.buttons["settingsButton"]
         if settingsBtn.waitForExistence(timeout: 4.0) {
             settingsBtn.tap()
             sleep(1)
-            let chimeToggle = app.switches["intercomChimeToggle"]
-            if !chimeToggle.exists {
+            let turnByTurnToggle = app.switches["spokenTurnByTurnToggle"]
+            if !turnByTurnToggle.exists {
                 app.swipeUp()
                 sleep(1)
             }
+            XCTAssertTrue(app.switches["studioVoiceToggle"].exists || turnByTurnToggle.exists, "Studio voice or GPS toggle must exist")
             captureScreenshot(named: "05_settings_intercom_chime", outputDir: screenshotOutputDir)
             let closeSettings = app.buttons["Fermer"]
             if closeSettings.exists { closeSettings.tap() }

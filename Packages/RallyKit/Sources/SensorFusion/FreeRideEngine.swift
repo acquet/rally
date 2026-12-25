@@ -36,6 +36,7 @@ public struct RouteMatchResult: Hashable, Sendable {
 /// forward progression transition score so stacked switchbacks/hairpins never jump tiers.
 public struct RouteMapMatcher: Sendable {
     private var lastMatchedS: Double?
+    private var lastMatchedIndex: Int?
     private var lastTimestamp: Date?
     public var offRouteThresholdMeters: Double
 
@@ -45,6 +46,7 @@ public struct RouteMapMatcher: Sendable {
 
     public mutating func reset() {
         lastMatchedS = nil
+        lastMatchedIndex = nil
         lastTimestamp = nil
     }
 
@@ -72,37 +74,60 @@ public struct RouteMapMatcher: Sendable {
         let sigmaDist = max(8.0, pose.positionStdDevMeters * 1.5)
         let sigmaHeading = 38.0
 
-        for i in 0..<samples.count {
-            let s = samples[i]
-            let dist = hypot(enu.east - s.east, enu.north - s.north)
-            // Fast spatial reject unless we haven't locked yet
-            if dist > 180.0 && bestScore > -1e8 { continue }
+        func scanRange(_ lo: Int, _ hi: Int) -> (idx: Int, score: Double, lateral: Double) {
+            var localBestIdx = lo
+            var localBestScore = -Double.greatestFiniteMagnitude
+            var localBestLateral = Double.greatestFiniteMagnitude
 
-            // Emission log-likelihood: spatial Gaussian + heading cone
-            var dHdg = (pose.headingDegrees - s.headingDegrees).truncatingRemainder(dividingBy: 360.0)
-            if dHdg > 180.0 { dHdg -= 360.0 }
-            if dHdg < -180.0 { dHdg += 360.0 }
+            for i in lo...hi {
+                let s = samples[i]
+                let dist = hypot(enu.east - s.east, enu.north - s.north)
+                if dist > 180.0 && localBestScore > -1e8 { continue }
 
-            let emissionSpatial = -(dist * dist) / (2.0 * sigmaDist * sigmaDist)
-            let emissionHeading = pose.speedMPS >= 2.0 ? -(dHdg * dHdg) / (2.0 * sigmaHeading * sigmaHeading) : 0.0
+                var dHdg = (pose.headingDegrees - s.headingDegrees).truncatingRemainder(dividingBy: 360.0)
+                if dHdg > 180.0 { dHdg -= 360.0 }
+                if dHdg < -180.0 { dHdg += 360.0 }
 
-            // Transition log-likelihood: strongly favors continuous curvilinear progression
-            let transition: Double
-            if let expS = expectedAdvance {
-                let dsErr = s.s - expS
-                // Penalize backward jumps more heavily than slight forward jitter
-                let sigmaTrans = dsErr < -10.0 ? 12.0 : 35.0
-                transition = -(dsErr * dsErr) / (2.0 * sigmaTrans * sigmaTrans)
-            } else {
-                transition = 0.0
+                let emissionSpatial = -(dist * dist) / (2.0 * sigmaDist * sigmaDist)
+                let emissionHeading = pose.speedMPS >= 2.0 ? -(dHdg * dHdg) / (2.0 * sigmaHeading * sigmaHeading) : 0.0
+
+                let transition: Double
+                if let expS = expectedAdvance {
+                    let dsErr = s.s - expS
+                    let sigmaTrans = dsErr < -10.0 ? 12.0 : 35.0
+                    transition = -(dsErr * dsErr) / (2.0 * sigmaTrans * sigmaTrans)
+                } else {
+                    transition = 0.0
+                }
+
+                let score = emissionSpatial + emissionHeading + transition
+                if score > localBestScore {
+                    localBestScore = score
+                    localBestIdx = i
+                    localBestLateral = dist
+                }
             }
+            return (localBestIdx, localBestScore, localBestLateral)
+        }
 
-            let score = emissionSpatial + emissionHeading + transition
-            if score > bestScore {
-                bestScore = score
-                bestIdx = i
-                bestLateral = dist
+        if let prevIdx = lastMatchedIndex, prevIdx >= 0 && prevIdx < samples.count {
+            let winLo = max(0, prevIdx - 80)
+            let winHi = min(samples.count - 1, prevIdx + 250)
+            let windowed = scanRange(winLo, winHi)
+            bestIdx = windowed.idx
+            bestScore = windowed.score
+            bestLateral = windowed.lateral
+            if bestLateral > 40.0 {
+                let full = scanRange(0, samples.count - 1)
+                bestIdx = full.idx
+                bestScore = full.score
+                bestLateral = full.lateral
             }
+        } else {
+            let full = scanRange(0, samples.count - 1)
+            bestIdx = full.idx
+            bestScore = full.score
+            bestLateral = full.lateral
         }
 
         let matched = samples[bestIdx]
@@ -164,6 +189,7 @@ public struct RouteMapMatcher: Sendable {
         let headingAlignment = angularDiffDegrees(pose.headingDegrees, finalHeading)
         if !offRoute {
             lastMatchedS = finalS
+            lastMatchedIndex = bestIdx
             lastTimestamp = pose.timestamp
         }
 

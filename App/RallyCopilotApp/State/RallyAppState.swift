@@ -10,6 +10,14 @@ import SensorFusion
 import Telemetry
 import UIKit
 
+public struct PrecomputedCornerOverlay: Identifiable, @unchecked Sendable {
+    public let id: UUID
+    public let severity: CornerSeverity
+    public let distanceStart: Double
+    public let distanceEnd: Double
+    public let coordinates: [CLLocationCoordinate2D]
+}
+
 public enum AppTab: Hashable, Sendable {
     case navigation
     case routes
@@ -77,6 +85,10 @@ public final class RallyAppState {
     private var wasSegmentRunningIds: Set<UUID> = []
     private var alertedCameraIds: Set<String> = []
     private var alertedUserAlertIds: Set<UUID> = []
+    private var isSchedulerTickInFlight: Bool = false
+    private var lastSchedulerTickDate: Date = .distantPast
+    private var lastOverlayWindowS: Double = -9999.0
+    private var cachedHasElevationData: Bool = false
     private var offRouteStartedAt: Date?
     private var hasAnnouncedArrival: Bool = false
     private var isRerouting: Bool = false
@@ -195,7 +207,27 @@ public final class RallyAppState {
     public var selectedVehicle: VehicleProfile = .sportRoadCar
     public var selectedGrip: GripProfile = .dryAsphalt
     public var notationSystem: NotationSystem = .sixToOne
-    public var audioConfig: CoDriverAudioConfig = .default
+    public var audioConfig: CoDriverAudioConfig = {
+        var cfg = CoDriverAudioConfig.default
+        if UserDefaults.standard.object(forKey: "rally.speakTurnByTurnInstructions") != nil {
+            cfg.speakTurnByTurnInstructions = UserDefaults.standard.bool(forKey: "rally.speakTurnByTurnInstructions")
+        } else {
+            cfg.speakTurnByTurnInstructions = false
+        }
+        return cfg
+    }() {
+        didSet {
+            UserDefaults.standard.set(audioConfig.speakTurnByTurnInstructions, forKey: "rally.speakTurnByTurnInstructions")
+        }
+    }
+
+    // MARK: - Precomputed Map Overlays (Zero Per-Frame Slicing inside Map Body)
+    public var previewRouteChunks: [[CLLocationCoordinate2D]] = []
+    public var allRouteCornerOverlays: [PrecomputedCornerOverlay] = []
+    public var visibleNavRouteChunks: [[CLLocationCoordinate2D]] = []
+    public var visibleNavCornerOverlays: [PrecomputedCornerOverlay] = []
+    public var freeRideRouteChunks: [[CLLocationCoordinate2D]] = []
+    public var freeRideCornerOverlays: [PrecomputedCornerOverlay] = []
 
     // MARK: - Live Telemetry & Co-Driver Calls
     public var currentCoordinate: GeoCoordinate?
@@ -205,16 +237,7 @@ public final class RallyAppState {
     public var currentHeadingDegrees: Double = 0.0
     public var currentDistanceS: Double = 0.0
     public var currentAltitudeMeters: Int?
-    public var hasElevationData: Bool {
-        guard let samples = activePackage?.samples, samples.count >= 2 else { return false }
-        var minEle = Double.greatestFiniteMagnitude
-        var maxEle = -Double.greatestFiniteMagnitude
-        for s in samples {
-            minEle = min(minEle, s.elevation)
-            maxEle = max(maxEle, s.elevation)
-        }
-        return (maxEle - minEle) >= 3.0
-    }
+    public var hasElevationData: Bool { cachedHasElevationData }
 
     public var currentSlopePercent: Int?
     public var currentGPSAccuracyMeters: Double?
@@ -720,6 +743,7 @@ public final class RallyAppState {
         plannedCandidates = []
         selectedCandidateId = nil
         activePackage = nil
+        clearPrecomputedRouteOverlays()
         destinationStop = nil
         detourStops = []
         isPickingDetourStop = false
@@ -771,6 +795,8 @@ public final class RallyAppState {
         destinationStop = snapshot.destinationStop
         preferSmallRoads = snapshot.preferSmallRoads
         activePackage = snapshot.activePackage
+        precomputeRouteOverlays(for: snapshot.activePackage)
+        updateVisibleNavOverlays(aroundS: snapshot.currentDistanceS, force: true)
         plannedCandidates = [reconstructedCandidate]
         selectedCandidateId = reconstructedCandidate.id
         currentDistanceS = snapshot.currentDistanceS
@@ -1089,7 +1115,11 @@ public final class RallyAppState {
                        self.currentDistanceS >= 150.0,
                        self.remainingDistanceMeters <= 35.0 {
                         self.hasAnnouncedArrival = true
-                        self.audioOutput.previewText("Vous êtes arrivé à destination.")
+                        self.audioOutput.speakStudioTokens(
+                            ["arrivee"],
+                            fallbackText: "Vous êtes arrivé à destination.",
+                            priority: .p1TightCorner
+                        )
                     }
                 } else {
                     self.displayCoordinate = fused.coordinate
@@ -1126,12 +1156,7 @@ public final class RallyAppState {
                 matchedRouteDistanceS: matchedS,
                 timestamp: fused.timestamp
             )
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let spoken = await self.scheduler.tick(pose: pose, globalWaypoints: []) {
-                    self.activeSpokenBanner = spoken
-                }
-            }
+            self.enqueueSchedulerTickIfReady(pose: pose)
         }
     }
 
@@ -1281,9 +1306,220 @@ public final class RallyAppState {
         pkg.navigationSteps = candidate.navigationSteps
         pkg.checksum = pkg.computeChecksum()
         activePackage = pkg
+        precomputeRouteOverlays(for: pkg)
+        updateVisibleNavOverlays(aroundS: 0.0, force: true)
         currentDistanceS = 0.0
         refreshUpcomingFeatures(atS: 0.0)
         refreshRouteContextAndTraffic(for: pkg, candidate: candidate)
+    }
+
+    public func syncAudioConfigToScheduler() {
+        let cfg = audioConfig
+        let pkg = activePackage
+        let notation = notationSystem
+        let navActive = isNavigating
+        Task { [weak self] in
+            guard let self else { return }
+            await self.scheduler.updateConfig(cfg)
+            if navActive, let pkg {
+                await self.scheduler.loadRoute(pkg, notationSystem: notation)
+            }
+        }
+    }
+
+    private func enqueueSchedulerTickIfReady(pose: VehiclePoseSnapshot) {
+        let now = Date()
+        guard !isSchedulerTickInFlight, now.timeIntervalSince(lastSchedulerTickDate) >= 0.18 else { return }
+        isSchedulerTickInFlight = true
+        lastSchedulerTickDate = now
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isSchedulerTickInFlight = false }
+            if let spoken = await self.scheduler.tick(pose: pose, globalWaypoints: []) {
+                self.activeSpokenBanner = spoken
+            }
+        }
+    }
+
+    // MARK: - Precomputed Map Polylines & Trimmed Corner Overlays
+
+    private func clearPrecomputedRouteOverlays() {
+        previewRouteChunks = []
+        allRouteCornerOverlays = []
+        visibleNavRouteChunks = []
+        visibleNavCornerOverlays = []
+        lastOverlayWindowS = -9999.0
+        cachedHasElevationData = false
+    }
+
+    private func precomputeRouteOverlays(for pkg: EnrichedRoutePackage) {
+        let samples = pkg.samples
+        if samples.count >= 2 {
+            var minEle = Double.greatestFiniteMagnitude
+            var maxEle = -Double.greatestFiniteMagnitude
+            for s in samples {
+                minEle = min(minEle, s.elevation)
+                maxEle = max(maxEle, s.elevation)
+            }
+            cachedHasElevationData = (maxEle - minEle) >= 3.0
+
+            let step = max(1, samples.count / 2200)
+            var sampled: [CLLocationCoordinate2D] = []
+            sampled.reserveCapacity(min(samples.count, 2210))
+            var idx = 0
+            while idx < samples.count {
+                sampled.append(CLLocationCoordinate2D(latitude: samples[idx].latitude, longitude: samples[idx].longitude))
+                idx += step
+            }
+            if let last = samples.last, (samples.count - 1) % step != 0 {
+                sampled.append(CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude))
+            }
+            previewRouteChunks = Self.chunkCoordinates(sampled, chunkSize: 180)
+            allRouteCornerOverlays = Self.computeTrimmedCornerOverlays(notes: pkg.paceNotes, in: samples)
+        } else {
+            cachedHasElevationData = false
+            previewRouteChunks = []
+            allRouteCornerOverlays = []
+        }
+        lastOverlayWindowS = -9999.0
+    }
+
+    private func updateVisibleNavOverlays(aroundS s: Double, force: Bool = false) {
+        guard let samples = activePackage?.samples, samples.count >= 2 else {
+            visibleNavRouteChunks = []
+            visibleNavCornerOverlays = []
+            return
+        }
+        guard force || abs(s - lastOverlayWindowS) >= 140.0 else { return }
+        lastOverlayWindowS = s
+
+        let startIdx = firstSampleIndex(atLeastS: max(0.0, s - 260.0), in: samples)
+        let endIdx = min(samples.count - 1, firstSampleIndex(atLeastS: s + 2500.0, in: samples))
+        let lo = min(startIdx, endIdx)
+        let sliceCoords = samples[lo...endIdx].map {
+            CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+        }
+        visibleNavRouteChunks = Self.chunkCoordinates(sliceCoords, chunkSize: 180)
+
+        let minS = s - 220.0
+        let maxS = s + 2500.0
+        visibleNavCornerOverlays = allRouteCornerOverlays.filter {
+            $0.distanceEnd >= minS && $0.distanceStart <= maxS
+        }
+    }
+
+    private func firstSampleIndex(atLeastS targetS: Double, in samples: [RoadSample]) -> Int {
+        var lo = 0
+        var hi = samples.count - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if samples[mid].s < targetS {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    private static func chunkCoordinates(_ coords: [CLLocationCoordinate2D], chunkSize: Int) -> [[CLLocationCoordinate2D]] {
+        guard coords.count > chunkSize, chunkSize >= 2 else { return coords.isEmpty ? [] : [coords] }
+        var chunks: [[CLLocationCoordinate2D]] = []
+        var start = 0
+        while start < coords.count - 1 {
+            let end = min(coords.count, start + chunkSize)
+            chunks.append(Array(coords[start..<end]))
+            if end == coords.count { break }
+            start = end - 1
+        }
+        return chunks
+    }
+
+    private static func computeTrimmedCornerOverlays(
+        notes: [PaceNote],
+        in samples: [RoadSample]
+    ) -> [PrecomputedCornerOverlay] {
+        guard samples.count >= 2 else { return [] }
+        func indexAtLeast(_ targetS: Double) -> Int {
+            var lo = 0
+            var hi = samples.count - 1
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if samples[mid].s < targetS { lo = mid + 1 } else { hi = mid }
+            }
+            return lo
+        }
+
+        var result: [PrecomputedCornerOverlay] = []
+        result.reserveCapacity(notes.count)
+        for note in notes {
+            let startIdx = min(samples.count - 1, indexAtLeast(note.distanceStart))
+            let endIdx = min(samples.count - 1, max(startIdx, indexAtLeast(note.distanceEnd)))
+            guard endIdx > startIdx else { continue }
+
+            let apexIdx = min(endIdx, max(startIdx, indexAtLeast(note.distanceApex)))
+            let spanCount = endIdx - startIdx + 1
+            var metric = [Double](repeating: 0.0, count: spanCount)
+            var peakMetric = 0.0
+
+            for offset in 0..<spanCount {
+                let i = startIdx + offset
+                let loK = max(0, i - 3)
+                let hiK = min(samples.count - 1, i + 3)
+
+                let e1 = samples[i].east - samples[loK].east
+                let n1 = samples[i].north - samples[loK].north
+                let e2 = samples[hiK].east - samples[i].east
+                let n2 = samples[hiK].north - samples[i].north
+                let chordLen = hypot(e1, n1) + hypot(e2, n2)
+
+                let localKappa: Double
+                if chordLen >= 2.0 && hypot(e1, n1) >= 0.5 && hypot(e2, n2) >= 0.5 {
+                    let a1 = atan2(n1, e1)
+                    let a2 = atan2(n2, e2)
+                    var dAngle = (a2 - a1).truncatingRemainder(dividingBy: 2.0 * .pi)
+                    if dAngle > .pi { dAngle -= 2.0 * .pi }
+                    if dAngle < -.pi { dAngle += 2.0 * .pi }
+                    localKappa = abs(dAngle) / max(4.0, chordLen)
+                } else {
+                    localKappa = abs(samples[i].curvature)
+                }
+
+                let val = max(localKappa, abs(samples[i].curvature) * 0.85)
+                metric[offset] = val
+                if val > peakMetric { peakMetric = val }
+            }
+
+            let thresh = max(0.0052, peakMetric * 0.34)
+            var trimLo = startIdx
+            var trimHi = endIdx
+            while trimLo < apexIdx && metric[trimLo - startIdx] < thresh { trimLo += 1 }
+            while trimHi > apexIdx && metric[trimHi - startIdx] < thresh { trimHi -= 1 }
+
+            let apexS = samples[apexIdx].s
+            while trimLo > startIdx && (apexS - samples[trimLo].s) < 6.0 { trimLo -= 1 }
+            while trimHi < endIdx && (samples[trimHi].s - apexS) < 6.0 { trimHi += 1 }
+
+            let coords: [CLLocationCoordinate2D]
+            if trimLo < trimHi {
+                coords = samples[trimLo...trimHi].map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+            } else {
+                let lo = max(startIdx, apexIdx - 1)
+                let hi = min(endIdx, apexIdx + 1)
+                guard lo < hi else { continue }
+                coords = samples[lo...hi].map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+            }
+            if coords.count >= 2 {
+                result.append(PrecomputedCornerOverlay(
+                    id: note.id,
+                    severity: note.severity,
+                    distanceStart: note.distanceStart,
+                    distanceEnd: note.distanceEnd,
+                    coordinates: coords
+                ))
+            }
+        }
+        return result
     }
 
     // MARK: - Live Weather (Open-Meteo, 10 min throttled)
@@ -1504,6 +1740,8 @@ public final class RallyAppState {
         plannedCandidates = [cand]
         selectedCandidateId = cand.id
         activePackage = pkg
+        precomputeRouteOverlays(for: pkg)
+        updateVisibleNavOverlays(aroundS: 0.0, force: true)
         sampleSpeedLimitsKmh = route.speedLimitsKmh
         routeSpeedCameras = route.speedCameras
         if let first = pkg.samples.first {
@@ -1814,7 +2052,11 @@ public final class RallyAppState {
                     if let b = savedSegments.first(where: { $0.id == id }) {
                         activeChronoSegmentName = b.segment.name
                     }
-                    audioOutput.previewText("Top chrono !")
+                    audioOutput.speakStudioTokens(
+                        ["top_chrono"],
+                        fallbackText: "Top chrono !",
+                        priority: .p1TightCorner
+                    )
                 }
                 if armedSegmentId == id || armedSegmentId == nil {
                     liveSegmentState = state
@@ -1830,7 +2072,11 @@ public final class RallyAppState {
                     }
                     let segName = savedSegments[bIdx].segment.name
                     lastCompletedSegmentRun = (segName, run, isNewPB)
-                    audioOutput.previewText(isNewPB ? "Arrivée ! Nouveau record personnel !" : "Arrivée ! Chrono enregistré.")
+                    audioOutput.speakStudioTokens(
+                        isNewPB ? ["arrivee", "record"] : ["arrivee"],
+                        fallbackText: isNewPB ? "Arrivée ! Nouveau record personnel !" : "Arrivée ! Chrono enregistré.",
+                        priority: .p1TightCorner
+                    )
                     // Reload engine with fresh PB reference
                     activeSegmentEngines[id] = SegmentTimerEngine(
                         segment: savedSegments[bIdx].segment,
@@ -2339,6 +2585,7 @@ public final class RallyAppState {
     }
 
     private func refreshUpcomingFeatures(atS s: Double) {
+        updateVisibleNavOverlays(aroundS: s)
         if let samples = activePackage?.samples,
            let idx = nearestSampleIndex(atS: s, in: samples) {
             let sPt = samples[idx]
@@ -2400,7 +2647,8 @@ public final class RallyAppState {
                 priority: .p1TightCorner,
                 text: msg,
                 urgentShortText: "Zone radar",
-                estimatedDurationSeconds: 2.5,
+                clipTokens: ["attention", "radar"],
+                estimatedDurationSeconds: 1.4,
                 featureDistanceS: cam.snappedRouteS ?? s + dist
             )
             Task { [weak self] in
@@ -2428,11 +2676,18 @@ public final class RallyAppState {
                 let triggerDist = alert.kind == .police ? 550.0 : 450.0
                 if dist >= 0.0 && dist <= triggerDist {
                     alertedUserAlertIds.insert(alert.id)
+                    let commTokens: [String] = switch alert.kind {
+                    case .police: ["attention", "police"]
+                    case .bump: ["attention", "bosse"]
+                    case .radar: ["attention", "radar"]
+                    default: []
+                    }
                     let announcement = SpokenAnnouncement(
                         priority: alert.kind == .police ? .p0Critical : .p1TightCorner,
                         text: alert.spokenText,
                         urgentShortText: alert.spokenText,
-                        estimatedDurationSeconds: 2.5,
+                        clipTokens: commTokens,
+                        estimatedDurationSeconds: commTokens.isEmpty ? 2.5 : 1.4,
                         isCustomWaypointCall: true,
                         featureDistanceS: alertS
                     )
@@ -2560,6 +2815,8 @@ public final class RallyAppState {
         spokenFreeRideCorners.removeAll()
         freeRideHorizonSamples = []
         freeRidePaceNotes = []
+        freeRideRouteChunks = []
+        freeRideCornerOverlays = []
         freeRideHorizonMeters = 0.0
         isFreeRideAmbiguousFork = false
         isFreeRideOffRoadPaused = false
@@ -2710,6 +2967,14 @@ public final class RallyAppState {
         let horizon = freeRideEngine.update(pose: pose, graph: localRoadGraph)
         freeRideHorizonSamples = horizon.horizonSamples
         freeRidePaceNotes = horizon.paceNotes
+        if horizon.horizonSamples.count >= 2 {
+            let coords = horizon.horizonSamples.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+            freeRideRouteChunks = Self.chunkCoordinates(coords, chunkSize: 180)
+            freeRideCornerOverlays = Self.computeTrimmedCornerOverlays(notes: horizon.paceNotes, in: horizon.horizonSamples)
+        } else {
+            freeRideRouteChunks = []
+            freeRideCornerOverlays = []
+        }
         freeRideHorizonMeters = horizon.predictedHorizonMeters
         isFreeRideAmbiguousFork = horizon.hasAmbiguousForkAhead
         isFreeRideOffRoadPaused = horizon.isPausedOnParkingOrOffRoad
@@ -2792,7 +3057,7 @@ public final class RallyAppState {
             priority: needCompression ? max(chunk.priority, .p1TightCorner) : chunk.priority,
             text: chosenText,
             urgentShortText: chunk.urgentShortText,
-            clipTokens: needCompression ? [] : chunk.clipTokens,
+            clipTokens: needCompression ? chunk.urgentClipTokens : chunk.clipTokens,
             estimatedDurationSeconds: chosenDur,
             wasCompressedForUrgency: needCompression,
             isCustomWaypointCall: false,

@@ -450,4 +450,33 @@ final class SensorFusionTests: XCTestCase {
         XCTAssertFalse(horizon.horizonSamples.isEmpty, "FreeRideHorizon must expose compiled horizonSamples for map rendering")
         XCTAssertFalse(horizon.paceNotes.isEmpty, "Right curve on main_2 must produce live Free Ride pace note")
     }
+
+    func testRouteMapMatcherWindowedSearchMatchesContinuousTrack() {
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+        let proj = LocalENUProjection(origin: origin)
+        // 3 km North track sampled every 2 m (1501 samples)
+        let samples: [RoadSample] = stride(from: 0.0, through: 3000.0, by: 2.0).map { s in
+            let geo = proj.toGeodetic(ENUCoordinate(east: 0.0, north: s, up: 0.0))
+            return RoadSample(
+                s: s, latitude: geo.latitude, longitude: geo.longitude,
+                east: 0.0, north: s, elevation: 1600.0, headingDegrees: 0.0
+            )
+        }
+
+        var matcher = RouteMapMatcher()
+        let t0 = Date(timeIntervalSince1970: 7_000_000)
+        for step in 0...60 {
+            let trueS = Double(step) * 45.0
+            let pose = FusedVehicleState(
+                coordinate: proj.toGeodetic(ENUCoordinate(east: 2.1, north: trueS, up: 0.0)),
+                east: 2.1, north: trueS, speedMPS: 20.0, headingDegrees: 0.0,
+                timestamp: t0.addingTimeInterval(Double(step) * 2.25)
+            )
+            let m = matcher.match(pose: pose, origin: origin, samples: samples)
+            XCTAssertNotNil(m)
+            XCTAssertEqual(m?.matchedS ?? -1.0, trueS, accuracy: 0.5)
+            XCTAssertEqual(m?.lateralOffsetMeters ?? -1.0, 2.1, accuracy: 0.3)
+            XCTAssertEqual(m?.isOffRoute, false)
+        }
+    }
 }

@@ -142,61 +142,85 @@ struct SettingsView: View {
                     }
                 }
 
-                Section("Voix Copilote Naturelle (Français)") {
+                Section("Voix Copilote Studio & Secours") {
+                    Toggle(isOn: Binding(
+                        get: { appState.audioOutput.isNeuralStudioVoiceEnabled },
+                        set: { appState.audioOutput.isNeuralStudioVoiceEnabled = $0 }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Voix Copilote Studio (Hors-ligne)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Voix neurale Henri • Latence nulle • 100% hors-ligne")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(appState.hudConfig.accentTheme.color)
+                    .accessibilityIdentifier("studioVoiceToggle")
+
                     HStack {
                         Text("Voix active")
                         Spacer()
                         Text(appState.audioOutput.activeVoiceDisplayName)
                             .font(.caption.bold())
                             .foregroundStyle(.cyan)
-                    }
-
-                    Picker("Choisir la voix", selection: $selectedVoiceId) {
-                        Text("Auto (FR)").tag("__auto__")
-                        ForEach(installedVoices) { v in
-                            Text("\(v.name) — \(v.qualityBadge)").tag(v.id)
-                        }
-                    }
-                    .onChange(of: selectedVoiceId) { _, newValue in
-                        appState.audioOutput.selectedVoiceIdentifier = (newValue == "__auto__") ? nil : newValue
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Fluidité / Débit vocal")
-                            Spacer()
-                            Text(String(format: "%.2fx", Double(speechRate) / 0.50))
-                                .monospacedDigit()
-                                .foregroundStyle(.cyan)
-                        }
-                        Slider(value: $speechRate, in: 0.44...0.60, step: 0.01)
-                            .tint(.cyan)
-                            .onChange(of: speechRate) { _, newRate in
-                                appState.audioOutput.baseSpeechRate = newRate
-                            }
+                            .lineLimit(1)
                     }
 
                     Button {
-                        appState.audioOutput.previewText("80 mètres, droite 4 qui referme 2 tard, sur gauche 3 long, attention dos-d'âne.")
+                        appState.audioOutput.previewStudioRallySample()
                     } label: {
-                        Label("Écouter un essai fluide", systemImage: "speaker.wave.3.fill")
+                        Label("Écouter un call copilote", systemImage: "speaker.wave.3.fill")
                             .font(.subheadline.bold())
                     }
 
-                    if !appState.audioOutput.hasHighQualityFrenchVoiceInstalled {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Label("Astuce pour une voix ultra-naturelle", systemImage: "sparkles")
-                                .font(.caption.bold())
-                                .foregroundStyle(.yellow)
-                            Text("Tu peux télécharger gratuitement les voix Apple neuronales sur ton iPhone : Réglages iOS → Accessibilité → Contenu énoncé → Voix → Français → Audrey ou Thomas (Améliorée / Premium). L'app les utilisera automatiquement !")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                    if !appState.audioOutput.isNeuralStudioVoiceEnabled {
+                        Picker("Voix de secours iOS", selection: $selectedVoiceId) {
+                            Text("Auto (FR)").tag("__auto__")
+                            ForEach(installedVoices) { v in
+                                Text("\(v.name) — \(v.qualityBadge)").tag(v.id)
+                            }
                         }
-                        .padding(.vertical, 4)
+                        .onChange(of: selectedVoiceId) { _, newValue in
+                            appState.audioOutput.selectedVoiceIdentifier = (newValue == "__auto__") ? nil : newValue
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Fluidité / Débit vocal")
+                                Spacer()
+                                Text(String(format: "%.2fx", Double(speechRate) / 0.48))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.cyan)
+                            }
+                            Slider(value: $speechRate, in: 0.42...0.56, step: 0.01)
+                                .tint(.cyan)
+                                .onChange(of: speechRate) { _, newRate in
+                                    appState.audioOutput.baseSpeechRate = newRate
+                                }
+                        }
                     }
                 }
 
                 Section("Audio Copilote & Latence Bluetooth") {
+                    Toggle(isOn: Binding(
+                        get: { appState.audioConfig.speakTurnByTurnInstructions },
+                        set: { newVal in
+                            appState.audioConfig.speakTurnByTurnInstructions = newVal
+                            appState.syncAudioConfigToScheduler()
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Guidage vocal GPS (noms de rues)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Désactivé : uniquement les calls de rallye")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(appState.hudConfig.accentTheme.color)
+                    .accessibilityIdentifier("spokenTurnByTurnToggle")
+
                     Picker("Verbosité", selection: $appState.audioConfig.verbosity) {
                         Text("Essentiel").tag(VerbosityLevel.essential)
                         Text("Rallye (standard)").tag(VerbosityLevel.rally)
@@ -210,7 +234,10 @@ struct SettingsView: View {
                             Text(String(format: "%.1f s", appState.audioConfig.reactionTimeSeconds))
                                 .monospacedDigit()
                         }
-                        Slider(value: $appState.audioConfig.reactionTimeSeconds, in: 1.5...4.5, step: 0.1)
+                        Slider(value: $appState.audioConfig.reactionTimeSeconds, in: 0.8...3.5, step: 0.1)
+                            .onChange(of: appState.audioConfig.reactionTimeSeconds) { _, _ in
+                                appState.syncAudioConfigToScheduler()
+                            }
                     }
 
                     VStack(alignment: .leading) {
@@ -221,6 +248,9 @@ struct SettingsView: View {
                                 .monospacedDigit()
                         }
                         Slider(value: $appState.audioConfig.bluetoothLatencySeconds, in: 0.0...0.45, step: 0.025)
+                            .onChange(of: appState.audioConfig.bluetoothLatencySeconds) { _, _ in
+                                appState.syncAudioConfigToScheduler()
+                            }
                     }
 
                     Toggle("Bip intercom avant alerte critique", isOn: Binding(
