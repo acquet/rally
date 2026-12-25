@@ -5,6 +5,7 @@ import MapKit
 import PaceNoteEngine
 import SensorFusion
 import SwiftUI
+import Telemetry
 
 /// Primary Waze-style Navigation & Rally Co-Driver view:
 /// - Full-screen interactive map (follows user in idle, frames route in preview, 3D heading-up in navigation)
@@ -367,6 +368,55 @@ struct WazeNavigationView: View {
                     CLLocationCoordinate2D(latitude: bundle.segment.finishGate.p2.latitude, longitude: bundle.segment.finishGate.p2.longitude),
                 ])
                 .stroke(.red, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+            }
+
+            // Nearby Public Rally Stages Overlay on Main Navigation Map
+            if appState.hudConfig.showNearbyRallyStagesOnMap,
+               appState.navigationPhase == .idle || appState.navigationPhase == .freeRide {
+                ForEach(appState.nearbyRallyStagesForMap) { stage in
+                    MapPolyline(coordinates: stage.previewCoordinates.map {
+                        CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+                    })
+                    .stroke(stage.category.badgeColor.opacity(0.65), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [6, 5]))
+
+                    Annotation("", coordinate: CLLocationCoordinate2D(latitude: stage.startCoordinate.latitude, longitude: stage.startCoordinate.longitude)) {
+                        Button {
+                            appState.selectedMapRallyStage = stage
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(stage.category.badgeColor)
+                                    .frame(width: 22, height: 22)
+                                Image(systemName: "flag.checkered")
+                                    .font(.system(size: 10, weight: .black))
+                                    .foregroundStyle(.black)
+                            }
+                            .overlay(Circle().stroke(.white, lineWidth: 1.3))
+                            .shadow(color: .black.opacity(0.5), radius: 3)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Live PB Ghost Car Marker during active Chrono run
+            if let ghost = appState.liveGhostCoordinate {
+                Annotation("PB", coordinate: CLLocationCoordinate2D(latitude: ghost.latitude, longitude: ghost.longitude)) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.purple.opacity(0.28))
+                            .frame(width: 34, height: 34)
+                        Circle()
+                            .fill(Color.purple.opacity(0.88))
+                            .frame(width: 22, height: 22)
+                        Image(systemName: "location.north.fill")
+                            .font(.system(size: 11, weight: .black))
+                            .foregroundStyle(.white)
+                            .rotationEffect(.degrees(appState.liveGhostHeadingDegrees))
+                    }
+                    .overlay(Circle().stroke(.white.opacity(0.85), lineWidth: 1.5))
+                    .shadow(color: .purple, radius: 5)
+                }
             }
 
             // Directional Waze-style Vehicle Chevron
@@ -1427,8 +1477,16 @@ struct WazeNavigationView: View {
         let overLimit = appState.isOverSpeedLimit
         let sz = appState.hudConfig.speedometerSize
         return VStack(alignment: .leading, spacing: 6) {
-            if appState.hudConfig.showHeartRateWidget, let bpm = appState.currentBPM {
-                heartRateHUDWidget(bpm: bpm)
+            if (appState.hudConfig.showHeartRateWidget && appState.currentBPM != nil)
+                || (appState.hudConfig.showOBDWidget && appState.currentOBDRPM != nil) {
+                HStack(spacing: 6) {
+                    if appState.hudConfig.showHeartRateWidget, let bpm = appState.currentBPM {
+                        heartRateHUDWidget(bpm: bpm)
+                    }
+                    if appState.hudConfig.showOBDWidget, let rpm = appState.currentOBDRPM {
+                        obdRPMHUDWidget(rpm: rpm)
+                    }
+                }
             }
             HStack(alignment: .bottom, spacing: 8) {
                 VStack(spacing: -2) {
@@ -1496,6 +1554,49 @@ struct WazeNavigationView: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("heartRateHUDWidget")
+    }
+
+    private func obdRPMHUDWidget(rpm: Int) -> some View {
+        let ratio = min(1.0, max(0.0, Double(rpm) / 7200.0))
+        let shiftColor: Color = rpm >= 6100 ? .red : (rpm >= 4800 ? .orange : .green)
+        return Button {
+            appState.showSensorsSheet = true
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Image(systemName: "gauge.with.dots.needle.67percent")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(shiftColor)
+                    Text("\(rpm)")
+                        .font(.system(size: 13, weight: .black, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                    Text("tr/m")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.secondary)
+                    if let temp = appState.currentOBDCoolantTempC {
+                        Text("\(temp)°")
+                            .font(.system(size: 9, weight: .bold).monospacedDigit())
+                            .foregroundStyle(temp >= 102 ? .red : .cyan)
+                    }
+                }
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.16)).frame(height: 3)
+                        Capsule().fill(shiftColor).frame(width: geo.size.width * ratio, height: 3)
+                    }
+                }
+                .frame(height: 3)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .frame(minWidth: 96)
+            .background(cardBgColor, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(shiftColor.opacity(0.65), lineWidth: 1.2))
+            .shadow(color: .black.opacity(0.5), radius: 4)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("obdRPMHUDWidget")
     }
 
     private var gForceWidget: some View {
@@ -1613,13 +1714,25 @@ struct WazeNavigationView: View {
     private var chronoLiveStripIfNeeded: some View {
         switch appState.liveSegmentState {
         case .armedStandingStart:
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Image(systemName: "stopwatch.fill").foregroundStyle(.yellow)
-                Text("CHRONO PRÊT — \(appState.activeChronoSegmentName ?? "Segment")")
+                Text("AUTO • \(appState.activeChronoSegmentName ?? "Segment")")
                     .font(.caption.bold())
                     .foregroundStyle(.yellow)
                     .lineLimit(1)
-                Spacer()
+                Spacer(minLength: 4)
+                Button {
+                    appState.manualStartArmedSegment()
+                } label: {
+                    Text("Top")
+                        .font(.caption2.weight(.black))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.green, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("manualStartChronoButton")
                 Button("Quitter") { appState.disarmSegment() }
                     .font(.caption2.bold())
                     .foregroundStyle(.secondary)
@@ -1631,29 +1744,59 @@ struct WazeNavigationView: View {
             .accessibilityIdentifier("chronoLiveStrip")
 
         case .running(let elapsed, let dist, let delta):
-            HStack(spacing: 8) {
-                Circle().fill(.green).frame(width: 7, height: 7)
-                Text(formatChronoTime(elapsed))
-                    .font(.callout.weight(.black).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                if let delta {
-                    let isAhead = delta <= 0.0
-                    Text(String(format: "%+.2fs", delta))
-                        .font(.caption.weight(.black).monospacedDigit())
-                        .foregroundStyle(isAhead ? .green : .red)
+            VStack(spacing: 4) {
+                HStack(spacing: 6) {
+                    Circle().fill(.green).frame(width: 7, height: 7)
+                    Text(formatChronoTime(elapsed))
+                        .font(.callout.weight(.black).monospacedDigit())
+                        .foregroundStyle(.white)
                         .lineLimit(1)
+                    if let delta {
+                        let isAhead = delta <= 0.0
+                        Text(String(format: "%+.2fs", delta))
+                            .font(.caption.weight(.black).monospacedDigit())
+                            .foregroundStyle(isAhead ? .green : .red)
+                            .lineLimit(1)
+                    }
+                    if let gap = appState.liveGhostGapMeters {
+                        let ahead = gap >= 0
+                        Text(String(format: "%@%.0fm", ahead ? "+" : "", gap))
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.purple)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 2)
+                    Text("\(Int(dist.rounded())) m")
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Button {
+                        appState.manualStopActiveSegment()
+                    } label: {
+                        Text("Stop")
+                            .font(.caption2.weight(.black))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(.red, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("manualStopChronoButton")
                 }
-                Spacer(minLength: 4)
-                Text("\(Int(dist.rounded())) m")
-                    .font(.caption2.bold().monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+
+                if !appState.liveSectorSummaries.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(appState.liveSectorSummaries) { sec in
+                            sectorBadge(sec)
+                        }
+                        Spacer()
+                    }
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(cardBgColor, in: Capsule())
-            .overlay(Capsule().stroke(.green, lineWidth: 1.6))
+            .background(cardBgColor, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(.green, lineWidth: 1.6))
             .accessibilityIdentifier("chronoLiveStrip")
 
         case .finished(let run):
@@ -1683,8 +1826,65 @@ struct WazeNavigationView: View {
             .accessibilityIdentifier("chronoLiveStrip")
 
         case .idle:
-            EmptyView()
+            if appState.armedSegmentId != nil {
+                HStack(spacing: 6) {
+                    Image(systemName: "stopwatch").foregroundStyle(.cyan)
+                    Text("AUTO • \(appState.activeChronoSegmentName ?? "Chrono")")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        appState.manualStartArmedSegment()
+                    } label: {
+                        Text("Top")
+                            .font(.caption2.weight(.black))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(.green, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("manualStartChronoButton")
+                    Button("Quitter") { appState.disarmSegment() }
+                        .font(.caption2.bold())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(cardBgColor, in: Capsule())
+                .overlay(Capsule().stroke(.cyan.opacity(0.7), lineWidth: 1.2))
+                .accessibilityIdentifier("chronoLiveStrip")
+            } else {
+                EmptyView()
+            }
         }
+    }
+
+    private func sectorBadge(_ sec: SectorSplitSummary) -> some View {
+        let (color, text): (Color, String) = {
+            switch sec.state {
+            case .pending:
+                return (.white.opacity(0.28), sec.label)
+            case .active:
+                return (.yellow, "\(sec.label) •")
+            case .completed(_, let delta, let isBest):
+                if isBest {
+                    let d = delta.map { String(format: "%+.1f", $0) } ?? "PB"
+                    return (.purple, "\(sec.label) \(d)")
+                }
+                if let delta {
+                    return (delta <= 0 ? .green : .red, String(format: "%@ %+.1f", sec.label, delta))
+                }
+                return (.green, "\(sec.label) OK")
+            }
+        }()
+        return Text(text)
+            .font(.system(size: 9, weight: .black).monospacedDigit())
+            .foregroundStyle(color == .white.opacity(0.28) ? .secondary : .black)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color, in: Capsule())
     }
 
     private func mapTemplateCircleButton(identifier: String) -> some View {

@@ -227,10 +227,18 @@ public struct VehicleEKF: Sendable {
             x[2] = max(0.0, x[2])
         }
 
-        // 3. Heading update (idx 3) when moving fast enough for reliable GPS course
+        // 3. Heading update (idx 3) with speed-adaptive covariance so slow-speed GPS course jitter
+        // never twists heading at hairpins/stops while crisp highway fixes stay tightly locked.
         if gps.isCourseValid {
             let measPsi = compassToMathRadians(gps.courseDegrees)
-            let crsDeg = gps.courseAccuracyDegrees > 0.0 ? max(3.0, gps.courseAccuracyDegrees) : 12.0
+            var crsDeg = gps.courseAccuracyDegrees > 0.0 ? gps.courseAccuracyDegrees : 12.0
+            if gps.speedMPS < 4.0 {
+                crsDeg = max(crsDeg, 35.0 - gps.speedMPS * 5.0)
+            } else if gps.speedMPS >= 8.0 && gps.horizontalAccuracyMeters <= 10.0 {
+                crsDeg = max(2.5, crsDeg)
+            } else {
+                crsDeg = max(3.0, crsDeg)
+            }
             let crsRad = crsDeg * .pi / 180.0
             scalarAngularUpdate(stateIndex: 3, measurementRad: measPsi, variance: crsRad * crsRad)
         }
@@ -239,6 +247,22 @@ public struct VehicleEKF: Sendable {
         x[4] = min(0.15, max(-0.15, x[4]))
         x[5] = min(2.0, max(-2.0, x[5]))
         lastGPSTimestamp = gps.timestamp
+    }
+
+    /// Fuses high-precision OBD-II wheel speed into the EKF velocity state (with ZUPT when stopped).
+    public mutating func updateOBDSpeed(speedMPS: Double, timestamp: Date) {
+        guard isInitialized, speedMPS >= 0.0 && speedMPS <= 110.0 else { return }
+        if speedMPS < 0.2 {
+            scalarUpdate(stateIndex: 2, measurement: 0.0, variance: 0.02)
+            x[2] = 0.0
+            x[5] *= 0.85
+        } else {
+            let sigma = 0.25
+            scalarUpdate(stateIndex: 2, measurement: speedMPS, variance: sigma * sigma)
+            x[2] = max(0.0, x[2])
+        }
+        x[5] = min(2.0, max(-2.0, x[5]))
+        _ = timestamp
     }
 
     /// Returns the current fused vehicle state snapshot with dead-reckoning health status.

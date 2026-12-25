@@ -20,6 +20,7 @@ public struct PrecomputedCornerOverlay: Identifiable, @unchecked Sendable {
 
 public enum AppTab: Hashable, Sendable {
     case navigation
+    case explore
     case routes
     case chrono
     case sessions
@@ -53,6 +54,15 @@ public final class RallyAppState {
     public let wearableManager = WearableAndExternalSensorManager()
     public let routePlanner = RoutePlannerService()
     public let placeSearch = PlaceSearchService()
+    public let rallyDiscovery = RallyDiscoveryService()
+    private let sharedEnrichmentCache: DiskEnrichmentCache = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let cacheURL = base
+            .appendingPathComponent("RallyCopilot", isDirectory: true)
+            .appendingPathComponent("EnrichmentCache", isDirectory: true)
+        return DiskEnrichmentCache(directoryURL: cacheURL)
+    }()
     private let sessionStore = NavigationSessionStore()
     private let sessionsStore = SessionsStore()
     private let roadContextService = RoadContextService()
@@ -133,6 +143,18 @@ public final class RallyAppState {
     public var currentHeartRateZone: HeartRateZone? {
         currentBPM.map { HeartRateZone.zone(for: $0, maxBPM: wearableManager.maxHeartRateBPM) }
     }
+    public var currentOBDRPM: Int?
+    public var currentOBDThrottlePercent: Double?
+    public var currentOBDCoolantTempC: Int?
+
+    // MARK: - Rally Events & Public Special Stages Discovery ("Spéciales" Tab)
+    public var rallyStagesCatalog: [RallyStageEntry] = RallyDiscoveryService.curatedStages
+    public var rallyEventsCatalog: [RallyEventItem] = RallyDiscoveryService.curatedEvents
+    public var isSearchingOSMTracks: Bool = false
+    public var selectedMapRallyStage: RallyStageEntry?
+    public var nearbyRallyStagesForMap: [RallyStageEntry] = []
+    private var lastNearbyStagesRefreshCoord: GeoCoordinate?
+    private var smoothedDemoRPM: Double = 1400.0
 
     // MARK: - Strava-Style Drive Sessions History ("Sessions" Tab)
     public var sessions: [DriveSessionRecord] = []
@@ -178,6 +200,10 @@ public final class RallyAppState {
     }
     public var liveSegmentState: SegmentTimingState = .idle
     public var activeChronoSegmentName: String?
+    public var liveGhostCoordinate: GeoCoordinate?
+    public var liveGhostHeadingDegrees: Double = 0.0
+    public var liveGhostGapMeters: Double?
+    public var liveSectorSummaries: [SectorSplitSummary] = []
     public var isRecordingNewSegment: Bool = false
     public var recordingSegmentPoints: [RawTrackPoint] = []
     public var lastCompletedSegmentRun: (segmentName: String, run: SegmentRun, isNewPB: Bool)?
@@ -419,6 +445,11 @@ public final class RallyAppState {
         seedDemoSessionIfNeeded()
         rebuildSegmentEngines()
         setupWearableCallbacks()
+        if let startCoord = currentCoordinate {
+            refreshNearbyRallyStages(around: startCoord, force: true)
+        } else {
+            nearbyRallyStagesForMap = Array(rallyStagesCatalog.prefix(8))
+        }
         if !isUITestMode {
             wearableManager.prepareIfPreviouslyPaired()
         }
@@ -916,6 +947,7 @@ public final class RallyAppState {
                     self.smoothedDemoBPM = self.smoothedDemoBPM * 0.86 + targetBPM * 0.14
                     self.currentBPM = Int(self.smoothedDemoBPM.rounded())
                 }
+                self.updateDemoOBDMetrics(speedMPS: frame.speedMPS, longG: self.currentLongitudinalG)
 
                 self.appendSessionSampleIfNeeded(
                     coord: frame.coordinate,
@@ -976,6 +1008,7 @@ public final class RallyAppState {
             self.currentLongitudinalG = self.sensorManager.latestLongitudinalG
             self.placeSearch.updateRegion(around: fused.coordinate)
             self.maybeRefreshWeather(around: fused.coordinate)
+            self.refreshNearbyRallyStages(around: fused.coordinate)
             if let alt = fused.coordinate.altitude {
                 self.currentAltitudeMeters = Int(alt.rounded())
             }
@@ -1002,6 +1035,7 @@ public final class RallyAppState {
                     self.smoothedDemoBPM = self.smoothedDemoBPM * 0.86 + targetBPM * 0.14
                     self.currentBPM = Int(self.smoothedDemoBPM.rounded())
                 }
+                self.updateDemoOBDMetrics(speedMPS: fused.speedMPS, longG: self.currentLongitudinalG)
                 self.appendSessionSampleIfNeeded(
                     coord: fused.coordinate,
                     speedMPS: fused.speedMPS,
@@ -1068,6 +1102,7 @@ public final class RallyAppState {
                 self.smoothedDemoBPM = self.smoothedDemoBPM * 0.86 + targetBPM * 0.14
                 self.currentBPM = Int(self.smoothedDemoBPM.rounded())
             }
+            self.updateDemoOBDMetrics(speedMPS: fused.speedMPS, longG: self.currentLongitudinalG)
             self.appendSessionSampleIfNeeded(
                 coord: fused.coordinate,
                 speedMPS: fused.speedMPS,
@@ -1084,12 +1119,15 @@ public final class RallyAppState {
                     matchedS = m.matchedS
                     self.currentDistanceS = m.matchedS
 
-                    // Waze-class road-lock: hard snap up to 42 m, smooth blend 42 -> 55 m
+                    // Tighter curvature-aware Waze-class road-lock:
+                    // snap hard within 28 m when heading agrees (<= 45 deg), smoothly blend 28 -> 45 m.
                     if let snapped = m.snappedCoordinate {
-                        if m.lateralOffsetMeters <= 42.0 {
+                        let hdgDiff = abs(Self.shortestSignedAngleDelta(from: m.routeHeadingDegrees, to: fused.headingDegrees))
+                        let snapCap = hdgDiff <= 45.0 ? 28.0 : 18.0
+                        if m.lateralOffsetMeters <= snapCap {
                             self.displayCoordinate = snapped
-                        } else if m.lateralOffsetMeters <= 55.0 {
-                            let blend = (m.lateralOffsetMeters - 42.0) / 13.0
+                        } else if m.lateralOffsetMeters <= snapCap + 17.0 {
+                            let blend = (m.lateralOffsetMeters - snapCap) / 17.0
                             self.displayCoordinate = GeoCoordinate(
                                 latitude: snapped.latitude + (fused.coordinate.latitude - snapped.latitude) * blend,
                                 longitude: snapped.longitude + (fused.coordinate.longitude - snapped.longitude) * blend,
@@ -1672,13 +1710,13 @@ public final class RallyAppState {
         cfg.resampleStepMeters = min(8.0, max(2.5, previousPkg.totalLengthMeters / 600.0))
 
         let orchestrator = EnrichmentDAGOrchestrator(
-            osmProvider: OverpassOSMProvider(),
+            osmProvider: OverpassOSMProvider(cache: sharedEnrichmentCache),
             elevationProvider: CascadingElevationProvider(providers: [
-                IGNGeoplateformeElevationProvider(chunkSize: 120),
-                CopernicusOpenElevationProvider(chunkSize: 100),
+                IGNGeoplateformeElevationProvider(cache: sharedEnrichmentCache, chunkSize: 120),
+                CopernicusOpenElevationProvider(cache: sharedEnrichmentCache, chunkSize: 100),
                 GPXFallbackElevationProvider(),
             ]),
-            contextProvider: OpenMeteoContextProvider(),
+            contextProvider: OpenMeteoContextProvider(cache: sharedEnrichmentCache),
             visionProvider: NoOpVisionProvider(),
             recceProvider: StaticRecceHazardProvider()
         )
@@ -1964,7 +2002,86 @@ public final class RallyAppState {
         armedSegmentId = nil
         activeChronoSegmentName = nil
         liveSegmentState = .idle
+        liveGhostCoordinate = nil
+        liveGhostGapMeters = nil
+        liveSectorSummaries = []
         rebuildSegmentEngines()
+    }
+
+    public func manualStartArmedSegment() {
+        let targetId = armedSegmentId ?? savedSegments.first?.id
+        guard let id = targetId,
+              let bundle = savedSegments.first(where: { $0.id == id }) else { return }
+        if armedSegmentId != id {
+            armedSegmentId = id
+            activeChronoSegmentName = bundle.segment.name
+            rebuildSegmentEngines()
+        }
+        guard var engine = activeSegmentEngines[id] else { return }
+        let coord = displayCoordinate ?? currentCoordinate ?? bundle.polylineCoordinates.first
+            ?? GeoCoordinate(latitude: 43.9775, longitude: 7.3917)
+        let sample = TimedTrackSample(
+            timestamp: Date(),
+            coordinate: coord,
+            speedMPS: currentSpeedMPS,
+            headingDegrees: currentHeadingDegrees,
+            aLongMPS2: currentLongitudinalG * 9.80665,
+            aLatMPS2: currentLateralG * 9.80665
+        )
+        let state = engine.manualStart(at: sample)
+        activeSegmentEngines[id] = engine
+        wasSegmentRunningIds.insert(id)
+        activeChronoSegmentName = bundle.segment.name
+        liveSegmentState = state
+        liveSectorSummaries = engine.sectorSummaries(bestSectorDurations: bundle.stats.bestSectorDurationsSeconds)
+        audioOutput.speakStudioTokens(
+            ["top_chrono"],
+            fallbackText: "Top chrono !",
+            priority: .p1TightCorner
+        )
+    }
+
+    public func manualStopActiveSegment() {
+        let targetId = armedSegmentId ?? wasSegmentRunningIds.first
+        guard let id = targetId,
+              var engine = activeSegmentEngines[id],
+              let bIdx = savedSegments.firstIndex(where: { $0.id == id }) else { return }
+        let coord = displayCoordinate ?? currentCoordinate ?? savedSegments[bIdx].polylineCoordinates.last
+            ?? GeoCoordinate(latitude: 43.9775, longitude: 7.3917)
+        let sample = TimedTrackSample(
+            timestamp: Date(),
+            coordinate: coord,
+            speedMPS: currentSpeedMPS,
+            headingDegrees: currentHeadingDegrees,
+            aLongMPS2: currentLongitudinalG * 9.80665,
+            aLatMPS2: currentLateralG * 9.80665
+        )
+        guard let finished = engine.manualFinish(at: sample), case .finished(let run) = finished else { return }
+        wasSegmentRunningIds.remove(id)
+        let prevPB = savedSegments[bIdx].stats.personalBestTimeSeconds
+        savedSegments[bIdx].runs.append(run)
+        let isNewPB = (prevPB == nil) || (run.totalTimeSeconds < prevPB!)
+        if !isUITestMode {
+            segmentsStore.save(savedSegments[bIdx])
+        }
+        let segName = savedSegments[bIdx].segment.name
+        lastCompletedSegmentRun = (segName, run, isNewPB)
+        liveSegmentState = finished
+        liveGhostCoordinate = nil
+        liveGhostGapMeters = nil
+        liveSectorSummaries = engine.sectorSummaries(bestSectorDurations: savedSegments[bIdx].stats.bestSectorDurationsSeconds)
+        audioOutput.speakStudioTokens(
+            isNewPB ? ["arrivee", "record"] : ["arrivee"],
+            fallbackText: isNewPB ? "Arrivée ! Nouveau record personnel !" : "Arrivée ! Chrono enregistré.",
+            priority: .p1TightCorner
+        )
+        activeSegmentEngines[id] = SegmentTimerEngine(
+            segment: savedSegments[bIdx].segment,
+            vehicleProfileId: selectedVehicle.id,
+            gripProfileId: selectedGrip.id,
+            startMode: savedSegments[bIdx].startMode,
+            referencePBRun: savedSegments[bIdx].personalBestRun
+        )
     }
 
     public func deleteSegment(id: UUID) {
@@ -2045,7 +2162,7 @@ public final class RallyAppState {
             activeSegmentEngines[id] = engine
 
             switch state {
-            case .running:
+            case .running(let elapsed, let currentDist, _):
                 anyRunning = true
                 if !wasSegmentRunningIds.contains(id) {
                     wasSegmentRunningIds.insert(id)
@@ -2060,6 +2177,18 @@ public final class RallyAppState {
                 }
                 if armedSegmentId == id || armedSegmentId == nil {
                     liveSegmentState = state
+                    if let bundle = savedSegments.first(where: { $0.id == id }) {
+                        liveSectorSummaries = engine.sectorSummaries(bestSectorDurations: bundle.stats.bestSectorDurationsSeconds)
+                        if let pbRun = engine.referencePBRun,
+                           let ghost = SegmentTimerEngine.interpolateGhostPose(atElapsedSeconds: elapsed, in: pbRun.samples) {
+                            liveGhostCoordinate = ghost.coordinate
+                            liveGhostHeadingDegrees = ghost.headingDegrees
+                            liveGhostGapMeters = currentDist - ghost.distanceMeters
+                        } else {
+                            liveGhostCoordinate = nil
+                            liveGhostGapMeters = nil
+                        }
+                    }
                 }
             case .finished(let run):
                 wasSegmentRunningIds.remove(id)
@@ -2088,6 +2217,8 @@ public final class RallyAppState {
                 }
                 if armedSegmentId == id || !anyRunning {
                     liveSegmentState = state
+                    liveGhostCoordinate = nil
+                    liveGhostGapMeters = nil
                 }
             case .armedStandingStart:
                 if armedSegmentId == id { liveSegmentState = state }
@@ -2122,7 +2253,26 @@ public final class RallyAppState {
             headingToleranceDegrees: 65.0
         )
         var splitGates: [SegmentGate] = []
-        if coords.count >= 6 {
+        if totalDist >= 300.0 && coords.count >= 9 {
+            // Automatic S1 / S2 / S3 sectors at 33.3% and 66.7% of segment distance
+            var cum = 0.0
+            let targets = [totalDist / 3.0, (2.0 * totalDist) / 3.0]
+            var targetIdx = 0
+            for i in 1..<coords.count where targetIdx < targets.count {
+                cum += GeoMath.haversineDistance(from: coords[i - 1], to: coords[i])
+                if cum >= targets[targetIdx] {
+                    let hdg = headingBetween(coords[i - 1], coords[i])
+                    splitGates.append(GeodesicGateDetector.makePerpendicularGate(
+                        label: "S\(targetIdx + 1)",
+                        center: coords[i],
+                        headingDegrees: hdg,
+                        widthMeters: 24.0,
+                        headingToleranceDegrees: 70.0
+                    ))
+                    targetIdx += 1
+                }
+            }
+        } else if coords.count >= 6 {
             let midIdx = coords.count / 2
             let midHdg = headingBetween(coords[midIdx - 1], coords[midIdx])
             splitGates.append(GeodesicGateDetector.makePerpendicularGate(
@@ -2246,12 +2396,16 @@ public final class RallyAppState {
                 speedMPS: refSpeed
             ))
         }
+        let demoSplitCount = bundle.segment.splitGates.count
+        let demoSplits: [Double] = demoSplitCount == 0
+            ? []
+            : (1...demoSplitCount).map { t * (Double($0) / Double(demoSplitCount + 1)) }
         let pbRun = SegmentRun(
             segmentId: bundle.segment.id,
             vehicleProfileId: selectedVehicle.id,
             gripProfileId: selectedGrip.id,
             totalTimeSeconds: max(1.0, t),
-            splitTimesSeconds: bundle.segment.splitGates.isEmpty ? [] : [t * 0.5],
+            splitTimesSeconds: demoSplits,
             distanceMeters: s,
             averageSpeedMPS: refSpeed,
             maxSpeedMPS: refSpeed * 1.25,
@@ -2283,6 +2437,207 @@ public final class RallyAppState {
                 self.currentLateralG = self.currentLateralG * 0.70 + g.y * 0.30
             }
         }
+        wearableManager.onOBDSpeedUpdate = { [weak self] speedMPS, ts in
+            guard let self else { return }
+            self.sensorManager.ingestOBDSpeed(speedMPS: speedMPS, timestamp: ts)
+            self.currentOBDRPM = self.wearableManager.latestOBDRPM
+            self.currentOBDThrottlePercent = self.wearableManager.latestOBDThrottlePercent
+            self.currentOBDCoolantTempC = self.wearableManager.latestOBDCoolantTempC
+        }
+    }
+
+    private func updateDemoOBDMetrics(speedMPS: Double, longG: Double) {
+        if let realRPM = wearableManager.latestOBDRPM {
+            currentOBDRPM = realRPM
+            currentOBDThrottlePercent = wearableManager.latestOBDThrottlePercent
+            currentOBDCoolantTempC = wearableManager.latestOBDCoolantTempC
+            return
+        }
+        guard isSimulatedDrive || wearableManager.isDemoOBDEnabled else { return }
+        let kmh = max(0.0, speedMPS * 3.6)
+        // Realistic 6-speed gearbox RPM curve
+        let gearRatios: [Double] = [0.0, 22.0, 38.0, 58.0, 82.0, 112.0, 145.0]
+        var targetRPM = 950.0
+        for g in 1...6 {
+            let maxKmh = gearRatios[g]
+            if kmh <= maxKmh || g == 6 {
+                let low = g == 1 ? 0.0 : gearRatios[g - 1] * 0.62
+                let frac = min(1.0, max(0.0, (kmh - low) / max(10.0, maxKmh - low)))
+                targetRPM = 2100.0 + frac * 4400.0
+                break
+            }
+        }
+        smoothedDemoRPM = smoothedDemoRPM * 0.65 + targetRPM * 0.35
+        currentOBDRPM = Int(smoothedDemoRPM.rounded())
+        currentOBDThrottlePercent = min(100.0, max(0.0, 18.0 + longG * 95.0))
+        currentOBDCoolantTempC = 89
+    }
+
+    // MARK: - Rally Discovery Actions ("Spéciales" Tab)
+
+    public func refreshNearbyRallyStages(around coord: GeoCoordinate, force: Bool = false) {
+        if !force, let last = lastNearbyStagesRefreshCoord, GeoMath.haversineDistance(from: last, to: coord) < 500.0 {
+            return
+        }
+        lastNearbyStagesRefreshCoord = coord
+        let sorted = rallyStagesCatalog.sorted {
+            GeoMath.haversineDistance(from: coord, to: $0.startCoordinate) <
+            GeoMath.haversineDistance(from: coord, to: $1.startCoordinate)
+        }
+        let within50km = sorted.filter { GeoMath.haversineDistance(from: coord, to: $0.startCoordinate) <= 50_000.0 }
+        nearbyRallyStagesForMap = Array((within50km.isEmpty ? sorted.prefix(6) : within50km.prefix(12)))
+    }
+
+    public func searchLiveTracksAround(_ coord: GeoCoordinate) async {
+        isSearchingOSMTracks = true
+        defer { isSearchingOSMTracks = false }
+        let found = await rallyDiscovery.searchNearbyOSMTracks(around: coord, radiusMeters: 40_000)
+        guard !found.isEmpty else { return }
+        var existingIds = Set(rallyStagesCatalog.map(\.id))
+        for item in found where !existingIds.contains(item.id) {
+            rallyStagesCatalog.append(item)
+            existingIds.insert(item.id)
+        }
+        refreshNearbyRallyStages(around: coord, force: true)
+    }
+
+    public func ensureSegmentExists(for stage: RallyStageEntry, roadCoords: [GeoCoordinate]) -> TimedSegmentBundle? {
+        if let existing = savedSegments.first(where: { $0.segment.name.lowercased() == stage.name.lowercased() }) {
+            return existing
+        }
+        let coords = roadCoords.count >= 4 ? roadCoords : stage.previewCoordinates
+        guard let bundle = buildSegmentBundle(name: stage.name, coords: coords) else { return nil }
+        savedSegments.insert(bundle, at: 0)
+        if !isUITestMode {
+            segmentsStore.save(bundle)
+        }
+        rebuildSegmentEngines()
+        return bundle
+    }
+
+    /// Routes from current location to the rally stage Start, creates/arms the stage Chrono segment automatically.
+    public func navigateToRallyStageAndArmChrono(_ stage: RallyStageEntry) async {
+        let origin = displayCoordinate ?? currentCoordinate ?? stage.startCoordinate
+        let stageCoords = await resolveRoadPolyline(for: stage)
+        if let seg = ensureSegmentExists(for: stage, roadCoords: stageCoords) {
+            armedSegmentId = seg.id
+            activeChronoSegmentName = seg.segment.name
+            liveSegmentState = .idle
+            liveGhostCoordinate = nil
+            liveGhostGapMeters = nil
+            liveSectorSummaries = []
+            rebuildSegmentEngines()
+        }
+        destinationStop = RoutePlanStop(label: "Départ — \(stage.name)", coordinate: stage.startCoordinate)
+        detourStops = []
+        await planRoutes(from: origin, to: destinationStop!, detours: [])
+        selectedTab = .navigation
+        if !plannedCandidates.isEmpty {
+            startNavigation(simulated: false)
+        }
+    }
+
+    /// Loads the rally stage itself with pace notes + armed Auto/Manual Chrono (with optional simulation).
+    public func launchRallyStageWithChrono(_ stage: RallyStageEntry, simulate: Bool) async {
+        let roadCoords = await resolveRoadPolyline(for: stage)
+        let rawPts = roadCoords.map { RawTrackPoint(coordinate: $0) }
+        var cfg = PaceNoteEngineConfig.enrichedRoute
+        cfg.notationSystem = notationSystem
+        cfg.segmentation = hudConfig.callDensity.makeSegmentationConfig()
+        let pkg = PaceNotePipeline().compile(
+            name: stage.name,
+            points: rawPts,
+            vehicle: selectedVehicle,
+            grip: selectedGrip,
+            config: cfg
+        )
+        let cand = PlannedRouteCandidate(
+            label: stage.name,
+            sourceRouter: stage.isLiveOSM ? "OpenStreetMap" : stage.rallyName,
+            points: rawPts,
+            navigationSteps: [],
+            distanceMeters: pkg.totalLengthMeters,
+            durationSeconds: max(60.0, pkg.totalLengthMeters / 16.0),
+            sinuosityDegPerKm: RoutePlannerService.computeSinuosityDegPerKm(coords: roadCoords),
+            isSmallRoadsChoice: true
+        )
+        if let seg = ensureSegmentExists(for: stage, roadCoords: roadCoords) {
+            armedSegmentId = seg.id
+            activeChronoSegmentName = seg.segment.name
+            liveSegmentState = .idle
+            liveGhostCoordinate = nil
+            liveGhostGapMeters = nil
+            liveSectorSummaries = []
+            rebuildSegmentEngines()
+        }
+        destinationStop = RoutePlanStop(label: stage.name, coordinate: roadCoords.last ?? stage.finishCoordinate)
+        plannedCandidates = [cand]
+        selectedCandidateId = cand.id
+        activePackage = pkg
+        precomputeRouteOverlays(for: pkg)
+        updateVisibleNavOverlays(aroundS: 0.0, force: true)
+        if let first = pkg.samples.first {
+            currentCoordinate = GeoCoordinate(latitude: first.latitude, longitude: first.longitude, altitude: first.elevation)
+            displayCoordinate = currentCoordinate
+            currentHeadingDegrees = first.headingDegrees
+        }
+        selectedTab = .navigation
+        startNavigation(simulated: simulate)
+    }
+
+    public func downloadAndEnrichRallyStage(_ stage: RallyStageEntry) async {
+        let roadCoords = await resolveRoadPolyline(for: stage)
+        let rawPts = roadCoords.map { RawTrackPoint(coordinate: $0) }
+        var cfg = PaceNoteEngineConfig.enrichedRoute
+        cfg.notationSystem = notationSystem
+        cfg.segmentation = hudConfig.callDensity.makeSegmentationConfig()
+        let pkg = PaceNotePipeline().compile(
+            name: stage.name,
+            points: rawPts,
+            vehicle: selectedVehicle,
+            grip: selectedGrip,
+            config: cfg
+        )
+        let saved = SavedRallyRoute(
+            name: stage.name,
+            notes: "\(stage.rallyName) • \(stage.surface.labelFR)",
+            package: pkg,
+            estimatedDurationSeconds: max(60.0, pkg.totalLengthMeters / 16.0),
+            sinuosityDegPerKm: RoutePlannerService.computeSinuosityDegPerKm(coords: roadCoords),
+            isEnrichedOffline: false
+        )
+        savedRoutes.insert(saved, at: 0)
+        if !isUITestMode {
+            savedRoutesStore.save(saved)
+        }
+        _ = ensureSegmentExists(for: stage, roadCoords: roadCoords)
+        if !isUITestMode {
+            await enrichSavedRoute(id: saved.id)
+        }
+        selectedTab = .routes
+    }
+
+    private func resolveRoadPolyline(for stage: RallyStageEntry) async -> [GeoCoordinate] {
+        if stage.id == "es_turini",
+           let url = Bundle.main.url(forResource: "col_du_turini_sample", withExtension: "gpx"),
+           let data = try? Data(contentsOf: url),
+           let track = try? GPXParser.parse(data: data),
+           track.points.count >= 10 {
+            return track.points.map(\.coordinate)
+        }
+        if !isUITestMode {
+            let candidates = await routePlanner.planRoutes(
+                from: stage.startCoordinate,
+                to: stage.finishCoordinate,
+                via: stage.waypoints,
+                preferSmallRoads: true,
+                avoidTolls: true
+            )
+            if let best = candidates.first, best.points.count >= 4 {
+                return best.points.map(\.coordinate)
+            }
+        }
+        return stage.previewCoordinates
     }
 
     public func startFreeSession() {
@@ -2408,7 +2763,10 @@ public final class RallyAppState {
             lateralG: lateralG,
             longitudinalG: longitudinalG,
             combinedG: hypot(lateralG, longitudinalG),
-            heartRateBPM: currentBPM
+            heartRateBPM: currentBPM,
+            rpm: currentOBDRPM,
+            throttlePercent: currentOBDThrottlePercent,
+            coolantTempC: currentOBDCoolantTempC
         ))
     }
 
@@ -2498,24 +2856,68 @@ public final class RallyAppState {
                 lateralG: latG,
                 longitudinalG: longG,
                 combinedG: combG,
-                heartRateBPM: Int(bpm.rounded())
+                heartRateBPM: Int(bpm.rounded()),
+                rpm: min(6900, max(1600, Int((2300.0 + vMPS * 115.0).rounded()))),
+                throttlePercent: min(100.0, max(0.0, 22.0 + longG * 90.0)),
+                coolantTempC: 89
             ))
             outIdx += 1
         }
 
+        // Build a second slightly slower comparison run (Passage #1) so 2-session comparison works out of the box
+        var pass1Samples: [DriveSessionSample] = []
+        var elapsed1 = 0.0
+        for (idx, s) in samples.enumerated() {
+            if idx > 0 {
+                let ds = max(0.0, s.distanceMeters - samples[idx - 1].distanceMeters)
+                let v1 = max(5.0, (s.speedKmh * 0.91) / 3.6)
+                elapsed1 += ds / v1
+            }
+            pass1Samples.append(DriveSessionSample(
+                id: s.id,
+                timestampOffsetSeconds: elapsed1,
+                distanceMeters: s.distanceMeters,
+                latitude: s.latitude,
+                longitude: s.longitude,
+                altitudeMeters: s.altitudeMeters,
+                speedKmh: s.speedKmh * 0.91,
+                lateralG: s.lateralG * 0.86,
+                longitudinalG: s.longitudinalG * 0.88,
+                combinedG: s.combinedG * 0.87,
+                heartRateBPM: s.heartRateBPM.map { max(70, $0 - 9) },
+                rpm: s.rpm.map { max(1400, Int(Double($0) * 0.91)) },
+                throttlePercent: s.throttlePercent.map { max(0.0, $0 * 0.88) },
+                coolantTempC: 87
+            ))
+        }
+
         let endDate = Date().addingTimeInterval(-3600)
         let startDate = endDate.addingTimeInterval(-max(1.0, elapsed))
-        if let demo = DriveSessionRecord.build(
-            title: "Col de Turini — Spéciale",
+        var seeded: [DriveSessionRecord] = []
+        if let demo2 = DriveSessionRecord.build(
+            title: "Col de Turini — Passage #2 (Attaque)",
             startedAt: startDate,
             endedAt: endDate,
             cornersCount: pkg.paceNotes.count,
-            sensorSourceLabel: "Démo Fitbit + GPS",
+            sensorSourceLabel: "Démo Fitbit + OBD-II",
             samples: samples
         ) {
-            sessions = [demo]
+            seeded.append(demo2)
+        }
+        if let demo1 = DriveSessionRecord.build(
+            title: "Col de Turini — Passage #1 (Sec)",
+            startedAt: startDate.addingTimeInterval(-1800),
+            endedAt: startDate.addingTimeInterval(-1800 + elapsed1),
+            cornersCount: pkg.paceNotes.count,
+            sensorSourceLabel: "Démo Fitbit + OBD-II",
+            samples: pass1Samples
+        ) {
+            seeded.append(demo1)
+        }
+        if !seeded.isEmpty {
+            sessions = seeded
             if !isUITestMode {
-                sessionsStore.save(demo)
+                for r in seeded { sessionsStore.save(r) }
             }
         }
     }
@@ -2699,10 +3101,15 @@ public final class RallyAppState {
         }
     }
 
-    private static func blendAngles(_ a: Double, _ b: Double, weightSecond w: Double) -> Double {
+    private static func shortestSignedAngleDelta(from a: Double, to b: Double) -> Double {
         var delta = (b - a).truncatingRemainder(dividingBy: 360.0)
         if delta > 180.0 { delta -= 360.0 }
         if delta < -180.0 { delta += 360.0 }
+        return delta
+    }
+
+    private static func blendAngles(_ a: Double, _ b: Double, weightSecond w: Double) -> Double {
+        let delta = shortestSignedAngleDelta(from: a, to: b)
         var out = (a + delta * w).truncatingRemainder(dividingBy: 360.0)
         if out < 0.0 { out += 360.0 }
         return out
@@ -2931,6 +3338,7 @@ public final class RallyAppState {
                     self.smoothedDemoBPM = self.smoothedDemoBPM * 0.86 + targetBPM * 0.14
                     self.currentBPM = Int(self.smoothedDemoBPM.rounded())
                 }
+                self.updateDemoOBDMetrics(speedMPS: frame.speedMPS, longG: self.currentLongitudinalG)
 
                 self.appendSessionSampleIfNeeded(
                     coord: frame.coordinate,

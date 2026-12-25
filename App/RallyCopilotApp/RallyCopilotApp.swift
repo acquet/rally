@@ -24,6 +24,12 @@ struct MainTabView: View {
                     Label("Navigation", systemImage: "location.north.fill")
                 }
 
+            RallyDiscoveryView(appState: appState)
+                .tag(AppTab.explore)
+                .tabItem {
+                    Label("Spéciales", systemImage: "flag.checkered.2.crossed")
+                }
+
             SavedRoutesView(appState: appState)
                 .tag(AppTab.routes)
                 .tabItem {
@@ -79,6 +85,10 @@ struct MainTabView: View {
         }
         .sheet(isPresented: $appState.showSensorsSheet) {
             SensorsConnectionSheet(appState: appState)
+                .preferredColorScheme(.dark)
+        }
+        .sheet(item: $appState.selectedMapRallyStage) { stage in
+            RallyStageDetailSheet(appState: appState, stage: stage)
                 .preferredColorScheme(.dark)
         }
     }

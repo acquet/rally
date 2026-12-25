@@ -85,7 +85,23 @@ final class RallyCopilotUITests: XCTestCase {
         stopButton.tap()
         XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0))
 
-        // 5. Settings (verify Studio Neural Voice, GPS street-name mute toggle & Intercom Chime)
+        // 5. Open "Spéciales" Discovery Tab (List + Interactive Map)
+        let exploreTab = app.tabBars.buttons["Spéciales"]
+        XCTAssertTrue(exploreTab.waitForExistence(timeout: 4.0), "'Spéciales' tab must exist")
+        exploreTab.tap()
+        sleep(2)
+        captureScreenshot(named: "07_discovery_speciales_list", outputDir: screenshotOutputDir)
+
+        let mapSegment = app.segmentedControls["discoveryViewModePicker"].buttons["Carte"]
+        if mapSegment.waitForExistence(timeout: 3.0) {
+            mapSegment.tap()
+            sleep(2)
+            captureScreenshot(named: "08_discovery_speciales_map", outputDir: screenshotOutputDir)
+        }
+
+        // 6. Settings (verify Studio Neural Voice, GPS street-name mute toggle & Intercom Chime)
+        let navTab = app.tabBars.buttons["Navigation"]
+        if navTab.exists { navTab.tap(); sleep(1) }
         let settingsBtn = app.buttons["settingsButton"]
         if settingsBtn.waitForExistence(timeout: 4.0) {
             settingsBtn.tap()
@@ -102,25 +118,37 @@ final class RallyCopilotUITests: XCTestCase {
             sleep(1)
         }
 
-        // 6. Sessions Tab (Strava-style history + Fitbit BLE card + lifetime stats)
+        // 7. Sessions Tab (Strava-style history + Fitbit BLE card + lifetime stats)
         let sessionsTab = app.tabBars.buttons["Sessions"]
         XCTAssertTrue(sessionsTab.waitForExistence(timeout: 4.0), "'Sessions' tab must exist")
         sessionsTab.tap()
         sleep(1)
         captureScreenshot(named: "09_sessions_history_tab", outputDir: screenshotOutputDir)
 
-        // 5. Open First Session Replay Detail (Map heatmap + scrubbed stats + Swift Charts)
+        // 8. Open First Session Replay Detail + 2-Session Comparison!
         let firstCard = app.buttons["sessionCard_0"]
         if firstCard.waitForExistence(timeout: 4.0) {
             firstCard.tap()
             sleep(2)
             XCTAssertTrue(app.sliders["sessionReplaySlider"].waitForExistence(timeout: 4.0), "Replay timeline slider must exist")
             captureScreenshot(named: "10_session_detail_replay", outputDir: screenshotOutputDir)
+
+            let compareBtn = app.buttons["compareSessionButton"]
+            if compareBtn.waitForExistence(timeout: 3.0) && compareBtn.isEnabled {
+                compareBtn.tap()
+                sleep(1)
+                let pickFirst = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'comparePick_'")).firstMatch
+                if pickFirst.waitForExistence(timeout: 3.0) {
+                    pickFirst.tap()
+                    sleep(2)
+                    captureScreenshot(named: "10b_session_comparison", outputDir: screenshotOutputDir)
+                }
+            }
             app.navigationBars.buttons.element(boundBy: 0).tap()
             sleep(1)
         }
 
-        // 6. Open Fitbit / BLE Sensors Sheet
+        // 9. Open Fitbit / OBD-II / BLE Sensors Sheet
         let sensorBtn = app.buttons["sessionsConnectSensorButton"]
         XCTAssertTrue(sensorBtn.waitForExistence(timeout: 4.0), "Fitbit sensor button must exist in Sessions tab")
         sensorBtn.tap()

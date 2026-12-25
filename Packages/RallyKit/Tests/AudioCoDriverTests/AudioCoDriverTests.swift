@@ -342,4 +342,48 @@ final class AudioCoDriverTests: XCTestCase {
         XCTAssertEqual(chunks[0].urgentClipTokens, ["droite_4"])
         XCTAssertEqual(chunks[1].clipTokens, ["droite_6", "a_fond"])
     }
+
+    func testStandaloneHazardsUseStudioClipsAndDeduplicateWithin45Meters() async {
+        let sink = RecordingSpeechOutput()
+        let scheduler = CoDriverScheduler(config: .default, output: sink)
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+
+        let crest1 = Hazard(type: .crest, severity: .high, s: 120, latitude: origin.latitude, longitude: origin.longitude)
+        let crestDup = Hazard(type: .crest, severity: .high, s: 145, latitude: origin.latitude, longitude: origin.longitude)
+        let dip = Hazard(type: .dip, severity: .medium, s: 250, latitude: origin.latitude, longitude: origin.longitude)
+
+        let pkg = EnrichedRoutePackage(
+            name: "Hazards Studio Test",
+            origin: origin,
+            totalLengthMeters: 400.0,
+            vehicleProfileId: VehicleProfile.sportRoadCar.id,
+            gripProfileId: GripProfile.dryAsphalt.id,
+            samples: [],
+            paceNotes: [],
+            hazards: [crest1, crestDup, dip],
+            customWaypoints: [],
+            speedProfile: [],
+            sourceStatuses: []
+        )
+
+        await scheduler.loadRoute(pkg)
+        let t0 = Date(timeIntervalSince1970: 5_000_000)
+
+        let first = await scheduler.tick(pose: VehiclePoseSnapshot(
+            coordinate: origin, headingDegrees: 0, speedMPS: 18.0, matchedRouteDistanceS: 95.0, timestamp: t0
+        ))
+        XCTAssertEqual(first?.clipTokens, ["sur_crete"])
+
+        // Duplicate crest at 145 m must be suppressed (within 45 m of 120 m)
+        let dupCheck = await scheduler.tick(pose: VehiclePoseSnapshot(
+            coordinate: origin, headingDegrees: 0, speedMPS: 18.0, matchedRouteDistanceS: 125.0, timestamp: t0.addingTimeInterval(2.5)
+        ))
+        XCTAssertNil(dupCheck)
+
+        // Dip at 250 m must fire with studio compression clip
+        let dipCall = await scheduler.tick(pose: VehiclePoseSnapshot(
+            coordinate: origin, headingDegrees: 0, speedMPS: 18.0, matchedRouteDistanceS: 215.0, timestamp: t0.addingTimeInterval(7.0)
+        ))
+        XCTAssertEqual(dipCall?.clipTokens, ["compression"])
+    }
 }

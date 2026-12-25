@@ -130,6 +130,12 @@ private final class FusionEngineWorker: @unchecked Sendable {
         }
     }
 
+    func ingestOBDSpeed(speedMPS: Double, timestamp: Date) {
+        queue.async {
+            self.ekf.updateOBDSpeed(speedMPS: speedMPS, timestamp: timestamp)
+        }
+    }
+
     func ingestGPS(_ incomingFix: GPSFix) {
         queue.async {
             var fix = incomingFix
@@ -471,6 +477,10 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         fusionWorker.ingestGPS(fix)
     }
 
+    public func ingestOBDSpeed(speedMPS: Double, timestamp: Date) {
+        fusionWorker.ingestOBDSpeed(speedMPS: speedMPS, timestamp: timestamp)
+    }
+
     private func configureBackgroundLocationSafely() {
         guard authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse else {
             return
@@ -516,10 +526,9 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
 
     public nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         let fresh = locations.filter { loc in
-            loc.horizontalAccuracy > 0.0 && abs(loc.timestamp.timeIntervalSinceNow) <= 3.5
+            loc.horizontalAccuracy > 0.0 && abs(loc.timestamp.timeIntervalSinceNow) <= 3.0
         }
-        guard let loc = fresh.last ?? locations.last else { return }
-        guard loc.horizontalAccuracy > 0.0 else { return }
+        guard let loc = fresh.last else { return }
 
         let fix = GPSFix(
             coordinate: GeoCoordinate(

@@ -80,6 +80,64 @@ struct SensorsConnectionSheet: View {
                     }
                 }
 
+                // OBD-II BLE Status Section
+                Section("Boîtier OBD-II Bluetooth LE (RPM / Vitesse)") {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(manager.obdConnectionState.isConnected ? Color.green.opacity(0.18) : Color.white.opacity(0.08))
+                                .frame(width: 40, height: 40)
+                            Image(systemName: "gauge.with.dots.needle.67percent")
+                                .font(.callout.bold())
+                                .foregroundStyle(manager.obdConnectionState.isConnected ? .green : .orange)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(manager.obdConnectionState.displayLabel)
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.white)
+                            Text("ELM327 BLE, Veepeak, Vgate iCar Pro, OBDLink")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if manager.obdConnectionState.isConnected {
+                            Button("Déco.") { manager.disconnectOBD() }
+                                .font(.caption.bold())
+                                .foregroundStyle(.red)
+                        }
+                    }
+
+                    if let rpm = appState.currentOBDRPM {
+                        HStack(spacing: 14) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("RPM").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                                Text("\(rpm)").font(.headline.weight(.black).monospacedDigit()).foregroundStyle(.green)
+                            }
+                            if let spd = manager.latestOBDSpeedKmh {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("VITESSE").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                                    Text("\(spd) km/h").font(.headline.weight(.black).monospacedDigit()).foregroundStyle(.cyan)
+                                }
+                            }
+                            if let thr = appState.currentOBDThrottlePercent {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("GAZ").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                                    Text("\(Int(thr.rounded()))%").font(.headline.weight(.black).monospacedDigit()).foregroundStyle(.orange)
+                                }
+                            }
+                            if let tmp = appState.currentOBDCoolantTempC {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("EAU").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                                    Text("\(tmp) °C").font(.headline.weight(.black).monospacedDigit()).foregroundStyle(.cyan)
+                                }
+                            }
+                        }
+                    }
+
+                    Toggle("Simuler OBD-II sans boîtier (démo)", isOn: Bindable(manager).isDemoOBDEnabled)
+                        .tint(.orange)
+                }
+
                 // Scan Controls & Discovered Devices
                 Section("Recherche Bluetooth LE") {
                     let isScanning = (manager.connectionState == .scanning)
@@ -96,7 +154,7 @@ struct SensorsConnectionSheet: View {
                             } else {
                                 Image(systemName: "magnifyingglass")
                             }
-                            Text(isScanning ? "Arrêter la recherche" : "Rechercher Fitbit / Cardio / GPS BLE")
+                            Text(isScanning ? "Arrêter la recherche" : "Rechercher Fitbit / OBD-II / GPS BLE")
                                 .font(.subheadline.bold())
                             Spacer()
                         }
@@ -162,13 +220,13 @@ struct SensorsConnectionSheet: View {
                             icon: "location.north.circle.fill",
                             color: .green,
                             title: "Précision GPS, Vitesse & Forces G",
-                            detail: "Les bracelets Fitbit ne partagent pas leurs trames GPS/IMU brutes aux apps tierces. Le moteur EKF iPhone (50 Hz) gère déjà la haute précision, et tu peux connecter un GPS externe BLE 10–25 Hz (ex: RaceBox Mini) pour passer à la précision piste."
+                            detail: "Le moteur EKF iPhone (50 Hz) fusionne automatiquement la vitesse roue de ton boîtier OBD-II BLE (Veepeak, Vgate iCar Pro, ELM327) ou un GPS externe 10–25 Hz (RaceBox Mini) pour une précision maximale."
                         )
                     }
                     .padding(.vertical, 4)
                 }
             }
-            .navigationTitle("Fitbit & Capteurs BLE")
+            .navigationTitle("Fitbit, OBD-II & BLE")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

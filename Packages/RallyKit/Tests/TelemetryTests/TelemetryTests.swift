@@ -105,4 +105,51 @@ final class TelemetryTests: XCTestCase {
         let vbo = TelemetryExporter.exportVBO(run: run1, segmentName: segment.name)
         XCTAssertTrue(vbo.contains("[header]") && vbo.contains("[data]"))
     }
+
+    func testGhostPoseInterpolationManualStartStopAndSectorSummaries() {
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+        let proj = LocalENUProjection(origin: origin)
+        func pt(_ n: Double) -> GeoCoordinate { proj.toGeodetic(ENUCoordinate(east: 0.0, north: n, up: 0.0)) }
+
+        let segment = Segment(
+            name: "Secteurs Test",
+            startGate: GeodesicGateDetector.makePerpendicularGate(label: "Départ", center: pt(0.0), headingDegrees: 0.0),
+            splitGates: [
+                GeodesicGateDetector.makePerpendicularGate(label: "S1", center: pt(100.0), headingDegrees: 0.0),
+                GeodesicGateDetector.makePerpendicularGate(label: "S2", center: pt(200.0), headingDegrees: 0.0),
+            ],
+            finishGate: GeodesicGateDetector.makePerpendicularGate(label: "Arrivée", center: pt(300.0), headingDegrees: 0.0),
+            nominalLengthMeters: 300.0
+        )
+
+        let t0 = Date(timeIntervalSince1970: 3_000_000.0)
+        var timer = SegmentTimerEngine(segment: segment)
+        _ = timer.manualStart(at: TimedTrackSample(timestamp: t0, coordinate: pt(10.0), speedMPS: 20.0, headingDegrees: 0.0))
+        XCTAssertTrue(timer.isRunning)
+
+        // Advance across S1 gate (100 m)
+        _ = timer.ingest(TimedTrackSample(timestamp: t0.addingTimeInterval(5.0), coordinate: pt(110.0), speedMPS: 20.0, headingDegrees: 0.0))
+        let sectors = timer.sectorSummaries()
+        XCTAssertEqual(sectors.count, 3)
+        if case .completed(let dur, _, _) = sectors[0].state {
+            XCTAssertGreaterThan(dur, 3.0)
+        } else {
+            XCTFail("Expected S1 completed, got \(sectors[0].state)")
+        }
+        XCTAssertEqual(sectors[1].state, .active)
+        XCTAssertEqual(sectors[2].state, .pending)
+
+        // Manual stop before Finish gate
+        let finished = timer.manualFinish(at: TimedTrackSample(timestamp: t0.addingTimeInterval(8.0), coordinate: pt(170.0), speedMPS: 20.0, headingDegrees: 0.0))
+        guard case .finished(let run) = finished else {
+            return XCTFail("Expected manualFinish to return .finished")
+        }
+        XCTAssertEqual(run.totalTimeSeconds, 8.0, accuracy: 0.01)
+
+        // Ghost pose interpolation at mid-run
+        let ghost = SegmentTimerEngine.interpolateGhostPose(atElapsedSeconds: 4.0, in: run.samples)
+        XCTAssertNotNil(ghost)
+        XCTAssertEqual(ghost?.distanceMeters ?? -1.0, 80.0, accuracy: 15.0)
+        XCTAssertEqual(ghost?.headingDegrees ?? -1.0, 0.0, accuracy: 5.0)
+    }
 }

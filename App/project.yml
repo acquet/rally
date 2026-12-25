@@ -72,7 +72,7 @@ targets:
         NSLocationTemporaryUsageDescriptionDictionary:
           RallyNavigation: "La position exacte (GPS haute précision) est indispensable pour annoncer chaque virage et chaque waypoint vocal au bon mètre."
         NSMotionUsageDescription: "Les capteurs IMU (gyroscope/accéléromètre) assurent la fusion capteur 50 Hz, la continuité en tunnel et la détection des bosses."
-        NSBluetoothAlwaysUsageDescription: "Permet de connecter votre bracelet Google Fitbit / capteur cardiaque Bluetooth (BPM en direct) ainsi qu'un récepteur GPS externe haute fréquence (10–25 Hz)."
+        NSBluetoothAlwaysUsageDescription: "Permet de connecter votre bracelet Google Fitbit / capteur cardiaque Bluetooth (BPM en direct), un boîtier OBD-II BLE (RPM, vitesse, température) ainsi qu'un récepteur GPS externe haute fréquence (10–25 Hz)."
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

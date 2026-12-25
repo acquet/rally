@@ -10,9 +10,10 @@ import UniformTypeIdentifiers
 struct SessionDetailReplayView: View {
     enum ReplayMetric: String, CaseIterable, Identifiable {
         case speed = "Vitesse"
+        case rpm = "RPM"
         case bpm = "BPM"
-        case gForce = "Forces G"
-        case altitude = "Altitude"
+        case gForce = "G"
+        case altitude = "Alt"
 
         var id: String { rawValue }
     }
@@ -26,9 +27,20 @@ struct SessionDetailReplayView: View {
     @State private var playbackSpeed: Int = 1
     @State private var cameraPosition: MapCameraPosition = .automatic
     @State private var showFitbitImporter: Bool = false
+    @State private var compareSessionId: UUID?
+    @State private var showComparePicker: Bool = false
 
     private var session: DriveSessionRecord? {
         appState.sessions.first(where: { $0.id == sessionId })
+    }
+
+    private var comparedSession: DriveSessionRecord? {
+        guard let cid = compareSessionId else { return nil }
+        return appState.sessions.first(where: { $0.id == cid })
+    }
+
+    private var comparableSessions: [DriveSessionRecord] {
+        appState.sessions.filter { $0.id != sessionId }
     }
 
     private var activeSample: DriveSessionSample? {
@@ -36,11 +48,21 @@ struct SessionDetailReplayView: View {
         return s.samples[min(max(0, scrubbedIndex), s.samples.count - 1)]
     }
 
+    private var activeComparedSample: DriveSessionSample? {
+        guard let ref = comparedSession, let cur = activeSample else { return nil }
+        return nearestSample(atDistanceMeters: cur.distanceMeters, in: ref.samples)
+    }
+
     var body: some View {
         Group {
             if let session {
                 ScrollView {
                     VStack(spacing: 12) {
+                        // 0. Comparison Banner (when comparing 2 sessions)
+                        if let cmp = comparedSession {
+                            comparisonBanner(sessionA: session, sessionB: cmp)
+                        }
+
                         // 1. Heatmap Map + Synchronized Moving Marker
                         heatmapMap(for: session)
                             .frame(height: 260)
@@ -49,17 +71,17 @@ struct SessionDetailReplayView: View {
 
                         // 2. Live Scrubbed Moment Readout
                         if let sample = activeSample {
-                            scrubbedStatsStrip(sample)
+                            scrubbedStatsStrip(sample, compared: activeComparedSample)
                         }
 
                         // 3. Play / Pause + Speed + Timeline Slider
                         replayControls(for: session)
 
                         // 4. Interactive Swift Charts Graph with Metric Picker
-                        metricChartCard(for: session)
+                        metricChartCard(for: session, compared: comparedSession)
 
                         // 5. Full Session Summary Grid
-                        summaryStatsGrid(for: session)
+                        summaryStatsGrid(for: session, compared: comparedSession)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
@@ -68,6 +90,20 @@ struct SessionDetailReplayView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
+                        Button {
+                            if comparedSession != nil {
+                                compareSessionId = nil
+                            } else {
+                                showComparePicker = true
+                            }
+                        } label: {
+                            Image(systemName: comparedSession != nil ? "square.split.2x1.fill" : "square.split.2x1")
+                                .foregroundStyle(comparedSession != nil ? .orange : .white)
+                        }
+                        .disabled(comparableSessions.isEmpty)
+                        .accessibilityLabel("Comparer deux sessions")
+                        .accessibilityIdentifier("compareSessionButton")
+
                         Button {
                             showFitbitImporter = true
                         } label: {
@@ -81,6 +117,35 @@ struct SessionDetailReplayView: View {
                         }
                         .accessibilityLabel("Exporter GPX")
                     }
+                }
+                .sheet(isPresented: $showComparePicker) {
+                    NavigationStack {
+                        List(comparableSessions) { candidate in
+                            Button {
+                                compareSessionId = candidate.id
+                                showComparePicker = false
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(candidate.title)
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(.white)
+                                    Text("\(String(format: "%.1f km", candidate.distanceMeters / 1000.0)) • \(formatDuration(candidate.durationSeconds)) • Max \(Int(candidate.maxSpeedKmh.rounded())) km/h")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .accessibilityIdentifier("comparePick_\(candidate.title)")
+                        }
+                        .navigationTitle("Comparer avec...")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Annuler") { showComparePicker = false }
+                            }
+                        }
+                    }
+                    .preferredColorScheme(.dark)
+                    .presentationDetents([.medium, .large])
                 }
                 .onAppear {
                     fitCamera(to: session.samples)
@@ -144,6 +209,23 @@ struct SessionDetailReplayView: View {
                         .overlay(Circle().stroke(.white, lineWidth: 2))
                 }
             }
+            if let cmp = comparedSession, cmp.samples.count >= 2 {
+                MapPolyline(coordinates: cmp.samples.map {
+                    CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+                })
+                .stroke(.orange.opacity(0.85), style: StrokeStyle(lineWidth: 3.5, lineCap: .round, dash: [6, 4]))
+
+                if let cmpCur = activeComparedSample {
+                    Annotation("", coordinate: CLLocationCoordinate2D(latitude: cmpCur.latitude, longitude: cmpCur.longitude)) {
+                        ZStack {
+                            Circle().fill(Color.orange.opacity(0.30)).frame(width: 22, height: 22)
+                            Circle().fill(Color.orange).frame(width: 11, height: 11)
+                            Circle().stroke(Color.white, lineWidth: 2).frame(width: 11, height: 11)
+                        }
+                    }
+                }
+            }
+
             if let cur = activeSample {
                 Annotation("", coordinate: CLLocationCoordinate2D(latitude: cur.latitude, longitude: cur.longitude)) {
                     ZStack {
@@ -159,16 +241,69 @@ struct SessionDetailReplayView: View {
         .mapControls { }
     }
 
-    private func scrubbedStatsStrip(_ s: DriveSessionSample) -> some View {
+    private func comparisonBanner(sessionA: DriveSessionRecord, sessionB: DriveSessionRecord) -> some View {
         HStack(spacing: 8) {
-            instantStat(label: "Temps", value: formatDuration(s.timestampOffsetSeconds), color: .white)
-            instantStat(label: "Vitesse", value: "\(Int(s.speedKmh.rounded())) km/h", color: .cyan)
-            instantStat(label: "G", value: String(format: "%.2f", s.combinedG), color: .yellow)
-            if let bpm = s.heartRateBPM {
-                let z = HeartRateZone.zone(for: bpm, maxBPM: appState.wearableManager.maxHeartRateBPM)
-                instantStat(label: "BPM", value: "\(bpm) \(z.shortCode)", color: z.color)
-            } else if let alt = s.altitudeMeters {
-                instantStat(label: "Alt", value: "\(Int(alt.rounded())) m", color: .white)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Circle().fill(.cyan).frame(width: 7, height: 7)
+                    Text(sessionA.title).font(.caption2.bold()).foregroundStyle(.cyan).lineLimit(1)
+                }
+                HStack(spacing: 5) {
+                    Circle().fill(.orange).frame(width: 7, height: 7)
+                    Text(sessionB.title).font(.caption2.bold()).foregroundStyle(.orange).lineLimit(1)
+                }
+            }
+            Spacer()
+            Button("Arrêter") {
+                compareSessionId = nil
+            }
+            .font(.caption2.bold())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.14), in: Capsule())
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.45), lineWidth: 1))
+    }
+
+    private func scrubbedStatsStrip(_ s: DriveSessionSample, compared cmp: DriveSessionSample?) -> some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                instantStat(label: "Temps", value: formatDuration(s.timestampOffsetSeconds), color: .white)
+                instantStat(label: "Vitesse", value: "\(Int(s.speedKmh.rounded())) km/h", color: .cyan)
+                if let rpm = s.rpm {
+                    instantStat(label: "RPM", value: "\(rpm)", color: .green)
+                } else {
+                    instantStat(label: "G", value: String(format: "%.2f", s.combinedG), color: .yellow)
+                }
+                if let bpm = s.heartRateBPM {
+                    let z = HeartRateZone.zone(for: bpm, maxBPM: appState.wearableManager.maxHeartRateBPM)
+                    instantStat(label: "BPM", value: "\(bpm) \(z.shortCode)", color: z.color)
+                } else if let alt = s.altitudeMeters {
+                    instantStat(label: "Alt", value: "\(Int(alt.rounded())) m", color: .white)
+                }
+            }
+
+            if let cmp {
+                let dt = s.timestampOffsetSeconds - cmp.timestampOffsetSeconds
+                let dv = s.speedKmh - cmp.speedKmh
+                HStack(spacing: 12) {
+                    Text(String(format: "Δ Temps %+.1fs", dt))
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(dt <= 0 ? .green : .red)
+                    Text(String(format: "Δ Vitesse %+.0f km/h", dv))
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(dv >= 0 ? .green : .red)
+                    if let r1 = s.rpm, let r2 = cmp.rpm {
+                        Text(String(format: "Δ %+d tr/m", r1 - r2))
+                            .font(.caption2.bold().monospacedDigit())
+                            .foregroundStyle(.orange)
+                    }
+                    Spacer()
+                }
             }
         }
         .padding(10)
@@ -220,7 +355,7 @@ struct SessionDetailReplayView: View {
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private func metricChartCard(for session: DriveSessionRecord) -> some View {
+    private func metricChartCard(for session: DriveSessionRecord, compared cmp: DriveSessionRecord?) -> some View {
         let accent = chartColor(for: selectedMetric)
         return VStack(alignment: .leading, spacing: 10) {
             Picker("Métrique", selection: $selectedMetric) {
@@ -237,14 +372,29 @@ struct SessionDetailReplayView: View {
                             x: .value("Distance", sample.distanceMeters / 1000.0),
                             y: .value(selectedMetric.rawValue, val)
                         )
-                        .foregroundStyle(accent.opacity(0.22))
+                        .foregroundStyle(accent.opacity(cmp == nil ? 0.22 : 0.10))
 
                         LineMark(
                             x: .value("Distance", sample.distanceMeters / 1000.0),
-                            y: .value(selectedMetric.rawValue, val)
+                            y: .value(selectedMetric.rawValue, val),
+                            series: .value("Session", "A")
                         )
                         .foregroundStyle(accent)
                         .lineStyle(StrokeStyle(lineWidth: 2.2))
+                    }
+                }
+
+                if let cmp {
+                    ForEach(cmp.samples) { sample in
+                        if let val = metricValue(for: sample, metric: selectedMetric) {
+                            LineMark(
+                                x: .value("Distance", sample.distanceMeters / 1000.0),
+                                y: .value(selectedMetric.rawValue, val),
+                                series: .value("Session", "B")
+                            )
+                            .foregroundStyle(.orange)
+                            .lineStyle(StrokeStyle(lineWidth: 2.0, dash: [5, 4]))
+                        }
                     }
                 }
 
@@ -262,22 +412,47 @@ struct SessionDetailReplayView: View {
                 }
             }
             .chartXAxisLabel("km")
-            .frame(height: 185)
+            .frame(height: 195)
         }
         .padding(12)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private func summaryStatsGrid(for session: DriveSessionRecord) -> some View {
+    private func summaryStatsGrid(for session: DriveSessionRecord, compared cmp: DriveSessionRecord?) -> some View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-            summaryTile("V. moyenne", "\(Int(session.averageSpeedKmh.rounded())) km/h", .cyan)
-            summaryTile("V. max", "\(Int(session.maxSpeedKmh.rounded())) km/h", .orange)
-            summaryTile("G lat. max", String(format: "%.2f G", session.maxLateralG), .yellow)
-            summaryTile("G frein max", String(format: "%.2f G", session.maxBrakingG), .red)
-            summaryTile("BPM moyen", session.averageBPM.map { "\($0) bpm" } ?? "—", .pink)
-            summaryTile("BPM max", session.maxBPM.map { "\($0) bpm" } ?? "—", .red)
-            summaryTile("Dénivelé +", "+\(session.elevationGainMeters) m", .green)
-            summaryTile("Durée", formatDuration(session.durationSeconds), .white)
+            summaryTile(
+                "V. moyenne",
+                "\(Int(session.averageSpeedKmh.rounded())) km/h",
+                .cyan,
+                delta: cmp.map { String(format: "%+.0f", session.averageSpeedKmh - $0.averageSpeedKmh) }
+            )
+            summaryTile(
+                "V. max",
+                "\(Int(session.maxSpeedKmh.rounded())) km/h",
+                .orange,
+                delta: cmp.map { String(format: "%+.0f", session.maxSpeedKmh - $0.maxSpeedKmh) }
+            )
+            summaryTile(
+                "G lat. max",
+                String(format: "%.2f G", session.maxLateralG),
+                .yellow,
+                delta: cmp.map { String(format: "%+.2f", session.maxLateralG - $0.maxLateralG) }
+            )
+            summaryTile(
+                "G frein max",
+                String(format: "%.2f G", session.maxBrakingG),
+                .red,
+                delta: cmp.map { String(format: "%+.2f", session.maxBrakingG - $0.maxBrakingG) }
+            )
+            summaryTile("BPM moyen", session.averageBPM.map { "\($0) bpm" } ?? "—", .pink, delta: nil)
+            summaryTile("RPM max", session.maxRPM.map { "\($0) tr/m" } ?? "—", .green, delta: nil)
+            summaryTile("Dénivelé +", "+\(session.elevationGainMeters) m", .green, delta: nil)
+            summaryTile(
+                "Durée",
+                formatDuration(session.durationSeconds),
+                .white,
+                delta: cmp.map { String(format: "%+.1fs", session.durationSeconds - $0.durationSeconds) }
+            )
         }
     }
 
@@ -295,11 +470,19 @@ struct SessionDetailReplayView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func summaryTile(_ title: String, _ value: String, _ color: Color) -> some View {
+    private func summaryTile(_ title: String, _ value: String, _ color: Color, delta: String?) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.caption2.bold())
-                .foregroundStyle(.secondary)
+            HStack {
+                Text(title)
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let delta {
+                    Text(delta)
+                        .font(.system(size: 10, weight: .black).monospacedDigit())
+                        .foregroundStyle(.orange)
+                }
+            }
             Text(value)
                 .font(.headline.weight(.black).monospacedDigit())
                 .foregroundStyle(color)
@@ -314,6 +497,7 @@ struct SessionDetailReplayView: View {
     private func metricValue(for s: DriveSessionSample, metric: ReplayMetric) -> Double? {
         switch metric {
         case .speed: return s.speedKmh
+        case .rpm: return s.rpm.map(Double.init)
         case .bpm: return s.heartRateBPM.map(Double.init)
         case .gForce: return s.combinedG
         case .altitude: return s.altitudeMeters
@@ -323,9 +507,10 @@ struct SessionDetailReplayView: View {
     private func chartColor(for metric: ReplayMetric) -> Color {
         switch metric {
         case .speed: return .cyan
+        case .rpm: return .green
         case .bpm: return .red
         case .gForce: return .yellow
-        case .altitude: return .green
+        case .altitude: return .mint
         }
     }
 
@@ -334,6 +519,8 @@ struct SessionDetailReplayView: View {
         switch selectedMetric {
         case .speed:
             ratio = s.speedKmh / maxSpeed
+        case .rpm:
+            ratio = Double(s.rpm ?? 2500) / 7000.0
         case .bpm:
             ratio = Double(s.heartRateBPM ?? 90) / maxBPM
         case .gForce:
@@ -345,6 +532,11 @@ struct SessionDetailReplayView: View {
         if ratio > 0.55 { return .orange }
         if ratio > 0.35 { return .yellow }
         return .green
+    }
+
+    private func nearestSample(atDistanceMeters d: Double, in samples: [DriveSessionSample]) -> DriveSessionSample? {
+        guard !samples.isEmpty else { return nil }
+        return samples.min(by: { abs($0.distanceMeters - d) < abs($1.distanceMeters - d) })
     }
 
     private func fitCamera(to samples: [DriveSessionSample]) {

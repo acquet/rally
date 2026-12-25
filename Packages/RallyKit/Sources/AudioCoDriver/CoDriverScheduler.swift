@@ -72,7 +72,18 @@ public actor CoDriverScheduler {
             notationSystem: notationSystem
         )
         let attachedHazardIds = Set(package.paceNotes.flatMap { $0.hazards.map(\.id) })
-        self.standaloneHazards = package.hazards.filter { !attachedHazardIds.contains($0.id) }
+        let unattached = package.hazards
+            .filter { !attachedHazardIds.contains($0.id) }
+            .sorted { $0.s < $1.s }
+        var dedupedHazards: [Hazard] = []
+        dedupedHazards.reserveCapacity(unattached.count)
+        for hz in unattached {
+            if let prev = dedupedHazards.last(where: { $0.type == hz.type }), abs(hz.s - prev.s) < 45.0 {
+                continue
+            }
+            dedupedHazards.append(hz)
+        }
+        self.standaloneHazards = dedupedHazards
         self.routeCustomWaypoints = package.customWaypoints
         self.navigationSteps = package.navigationSteps
         self.spokenChunkNoteIds.removeAll()
@@ -224,7 +235,8 @@ public actor CoDriverScheduler {
                 let requiredDist = config.callDistanceMeters(
                     currentSpeedMPS: pose.speedMPS,
                     targetSpeedMPS: chunk.targetSpeedMPS,
-                    speechDurationSeconds: chunk.estimatedDurationSeconds
+                    speechDurationSeconds: chunk.estimatedDurationSeconds,
+                    extraLeadSeconds: chunk.priority == .p0Critical ? 0.45 : 0.0
                 )
 
                 if distAhead <= requiredDist {
@@ -273,9 +285,13 @@ public actor CoDriverScheduler {
                 if distAhead <= reqDist {
                     let prio: AudioPriority = hz.severity >= .high ? .p0Critical : (hz.severity == .medium ? .p1TightCorner : .p2Standard)
                     let hzTokens: [String] = switch hz.type {
-                    case .bump: ["attention", "bosse"]
+                    case .bump, .pothole, .roughRoad: ["attention", "bosse"]
                     case .speedBump: ["attention", "dos_dane"]
                     case .gravel: ["attention", "gravier"]
+                    case .crest: ["sur_crete"]
+                    case .dip: ["compression"]
+                    case .steepDrop: ["plonge"]
+                    case .dontCut: ["ne_pas_couper"]
                     default: []
                     }
                     candidates.append(CandidateEntry(

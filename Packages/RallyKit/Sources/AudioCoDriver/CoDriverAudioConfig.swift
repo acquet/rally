@@ -73,15 +73,16 @@ public struct CoDriverAudioConfig: Codable, Hashable, Sendable {
     public static let `default` = CoDriverAudioConfig()
 
     /// Dynamic anticipation distance formula (Section 6.1):
-    ///   `d_call = max(0, v^2 - v_c^2) / (2 * a_brake) + v * (T_react + t_speech + tau_BT)`
+    ///   `d_call = max(0, v^2 - v_c^2) / (2 * a_brake) + v * (T_react + t_speech + tau_BT + extraLead)`
     public func callDistanceMeters(
         currentSpeedMPS v: Double,
         targetSpeedMPS vc: Double,
-        speechDurationSeconds tSpeech: Double
+        speechDurationSeconds tSpeech: Double,
+        extraLeadSeconds: Double = 0.0
     ) -> Double {
         let brakingDist = max(0.0, v * v - vc * vc) / (2.0 * anticipationBrakeDecelMPS2)
-        let leadDist = v * (reactionTimeSeconds + tSpeech + bluetoothLatencySeconds)
-        return min(260.0, max(22.0, brakingDist + leadDist))
+        let leadDist = v * (reactionTimeSeconds + tSpeech + bluetoothLatencySeconds + max(0.0, extraLeadSeconds))
+        return min(280.0, max(22.0, brakingDist + leadDist))
     }
 }
 

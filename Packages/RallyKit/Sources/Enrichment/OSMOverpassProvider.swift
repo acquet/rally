@@ -10,6 +10,7 @@ public struct OverpassOSMProvider: OSMDataProvider, Sendable {
     public static let defaultAttribution = "© OpenStreetMap contributors (ODbL)"
 
     public var endpointURL: URL
+    public var fallbackEndpointURLs: [URL]
     public var httpClient: any HTTPClient
     public var cache: (any EnrichmentCacheStore)?
     public var cacheTTLSeconds: TimeInterval
@@ -17,12 +18,14 @@ public struct OverpassOSMProvider: OSMDataProvider, Sendable {
 
     public init(
         endpointURL: URL = URL(string: "https://overpass-api.de/api/interpreter")!,
+        fallbackEndpointURLs: [URL] = [URL(string: "https://overpass.kumi.systems/api/interpreter")!],
         httpClient: any HTTPClient = URLSessionHTTPClient(),
         cache: (any EnrichmentCacheStore)? = nil,
         cacheTTLSeconds: TimeInterval = 14.0 * 86_400.0,
         timeoutSeconds: TimeInterval = 15.0
     ) {
         self.endpointURL = endpointURL
+        self.fallbackEndpointURLs = fallbackEndpointURLs
         self.httpClient = httpClient
         self.cache = cache
         self.cacheTTLSeconds = cacheTTLSeconds
@@ -44,36 +47,44 @@ public struct OverpassOSMProvider: OSMDataProvider, Sendable {
         bodyComponents.queryItems = [URLQueryItem(name: "data", value: query)]
         let formBody = Data((bodyComponents.percentEncodedQuery ?? "").utf8)
 
-        let request = HTTPRequest(
-            url: endpointURL,
-            method: "POST",
-            headers: [
-                "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
-                "Accept": "application/json",
-                "User-Agent": "RallyCopilot-iOS/1.0 (ODbL compliant)",
-            ],
-            body: formBody,
-            timeoutSeconds: timeoutSeconds
-        )
+        let endpoints = [endpointURL] + fallbackEndpointURLs
+        var lastErrorDescription = "Aucune réponse"
 
-        do {
-            let response = try await httpClient.send(request)
-            guard response.isSuccess else {
-                return unavailableResult(count: coordinates.count, detail: "Overpass HTTP \(response.statusCode)")
+        for endpoint in endpoints {
+            let request = HTTPRequest(
+                url: endpoint,
+                method: "POST",
+                headers: [
+                    "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+                    "Accept": "application/json",
+                    "User-Agent": "RallyCopilot-iOS/1.0 (ODbL compliant)",
+                ],
+                body: formBody,
+                timeoutSeconds: timeoutSeconds
+            )
+
+            do {
+                let response = try await httpClient.send(request)
+                guard response.isSuccess else {
+                    lastErrorDescription = "Overpass HTTP \(response.statusCode) (\(endpoint.host ?? "mirror"))"
+                    continue
+                }
+                let parsed = try parseOverpassPayload(
+                    data: response.body,
+                    coordinates: coordinates,
+                    distancesS: distancesS
+                )
+                await cache?.save(parsed, forKey: cacheKey, ttlSeconds: cacheTTLSeconds, now: Date())
+                return parsed
+            } catch {
+                lastErrorDescription = error.localizedDescription
             }
-            let parsed = try parseOverpassPayload(
-                data: response.body,
-                coordinates: coordinates,
-                distancesS: distancesS
-            )
-            await cache?.save(parsed, forKey: cacheKey, ttlSeconds: cacheTTLSeconds, now: Date())
-            return parsed
-        } catch {
-            return unavailableResult(
-                count: coordinates.count,
-                detail: "OSM indisponible (\(error.localizedDescription)) — géométrie GPX seule"
-            )
         }
+
+        return unavailableResult(
+            count: coordinates.count,
+            detail: "OSM indisponible (\(lastErrorDescription)) — géométrie GPX seule"
+        )
     }
 
     // MARK: - Overpass QL Builder
@@ -102,6 +113,7 @@ public struct OverpassOSMProvider: OSMDataProvider, Sendable {
           node["railway"="level_crossing"](\(bbox));
           node["ford"](\(bbox));
           node["hazard"](\(bbox));
+          node["mountain_pass"="yes"](\(bbox));
           way["landuse"="forest"](\(bbox));
           way["natural"="wood"](\(bbox));
         );

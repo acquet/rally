@@ -479,4 +479,43 @@ final class SensorFusionTests: XCTestCase {
             XCTAssertEqual(m?.isOffRoute, false)
         }
     }
+
+    func testOBDResponseParserExtractsPIDsAndRejectsErrors() {
+        XCTAssertNil(ExternalSensorParsers.parseOBDResponse("NO DATA\r>"))
+        XCTAssertNil(ExternalSensorParsers.parseOBDResponse("SEARCHING...\r>"))
+        XCTAssertNil(ExternalSensorParsers.parseOBDResponse("?"))
+
+        let rpm = ExternalSensorParsers.parseOBDResponse("41 0C 1A F8 \r>")
+        XCTAssertEqual(rpm?.rpm, 1726) // (0x1A*256 + 0xF8)/4 = 6904/4 = 1726
+
+        let speed = ExternalSensorParsers.parseOBDResponse("41 0D 5A \r>")
+        XCTAssertEqual(speed?.speedKmh, 90)
+
+        let multi = ExternalSensorParsers.parseOBDResponse("41 0D 46 41 05 82 41 11 80 41 5C 8C")
+        XCTAssertEqual(multi?.speedKmh, 70)
+        XCTAssertEqual(multi?.coolantTempC, 90) // 0x82 (130) - 40 = 90 °C
+        XCTAssertEqual(multi?.oilTempC, 100) // 0x8C (140) - 40 = 100 °C
+        XCTAssertEqual(multi?.throttlePercent ?? -1.0, 50.19, accuracy: 0.2)
+    }
+
+    func testVehicleEKFOBDSpeedUpdateAndZUPT() {
+        var ekf = VehicleEKF()
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+        let t0 = Date(timeIntervalSince1970: 8_000_000)
+
+        ekf.update(gps: GPSFix(
+            coordinate: origin,
+            horizontalAccuracyMeters: 8.0,
+            speedMPS: 18.0,
+            courseDegrees: 0.0,
+            timestamp: t0
+        ))
+        ekf.updateOBDSpeed(speedMPS: 22.0, timestamp: t0.addingTimeInterval(0.2))
+        let st1 = ekf.currentState(at: t0.addingTimeInterval(0.2))
+        XCTAssertGreaterThan(st1?.speedMPS ?? 0.0, 20.5)
+
+        ekf.updateOBDSpeed(speedMPS: 0.0, timestamp: t0.addingTimeInterval(0.5))
+        let st2 = ekf.currentState(at: t0.addingTimeInterval(0.5))
+        XCTAssertEqual(st2?.speedMPS ?? -1.0, 0.0, accuracy: 0.05)
+    }
 }

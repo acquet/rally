@@ -133,6 +133,8 @@ struct HUDCustomizerSheet: View {
                     Toggle("G-Mètre (Forces G en direct)", isOn: $appState.hudConfig.showGForceWidget)
                     Toggle("Widget BPM (Fitbit / Cardio)", isOn: $appState.hudConfig.showHeartRateWidget)
                     Toggle("Zone cardiaque (Z1–Z5)", isOn: $appState.hudConfig.showHeartRateZoneBar)
+                    Toggle("Widget OBD-II (RPM / Temp)", isOn: $appState.hudConfig.showOBDWidget)
+                    Toggle("Spéciales de rallye sur la carte", isOn: $appState.hudConfig.showNearbyRallyStagesOnMap)
                     Toggle("Boussole numérique (Cap)", isOn: $appState.hudConfig.showCompassPill)
                     Toggle("Barre de progression trajet", isOn: $appState.hudConfig.showProgressBar)
                     Toggle("Virages colorés par gravité", isOn: $appState.hudConfig.showCornerSeverityColors)

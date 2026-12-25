@@ -17,6 +17,9 @@ public struct DriveSessionSample: Codable, Hashable, Sendable, Identifiable {
     public var longitudinalG: Double
     public var combinedG: Double
     public var heartRateBPM: Int?
+    public var rpm: Int?
+    public var throttlePercent: Double?
+    public var coolantTempC: Int?
 
     public init(
         id: Int,
@@ -29,7 +32,10 @@ public struct DriveSessionSample: Codable, Hashable, Sendable, Identifiable {
         lateralG: Double = 0.0,
         longitudinalG: Double = 0.0,
         combinedG: Double = 0.0,
-        heartRateBPM: Int? = nil
+        heartRateBPM: Int? = nil,
+        rpm: Int? = nil,
+        throttlePercent: Double? = nil,
+        coolantTempC: Int? = nil
     ) {
         self.id = id
         self.timestampOffsetSeconds = timestampOffsetSeconds
@@ -42,6 +48,9 @@ public struct DriveSessionSample: Codable, Hashable, Sendable, Identifiable {
         self.longitudinalG = longitudinalG
         self.combinedG = combinedG
         self.heartRateBPM = heartRateBPM
+        self.rpm = rpm
+        self.throttlePercent = throttlePercent
+        self.coolantTempC = coolantTempC
     }
 }
 
@@ -63,6 +72,8 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
     public var averageBPM: Int?
     public var maxBPM: Int?
     public var minBPM: Int?
+    public var averageRPM: Int?
+    public var maxRPM: Int?
     public var cornersCount: Int
     public var sensorSourceLabel: String
     public var samples: [DriveSessionSample]
@@ -85,6 +96,8 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
         averageBPM: Int?,
         maxBPM: Int?,
         minBPM: Int?,
+        averageRPM: Int? = nil,
+        maxRPM: Int? = nil,
         cornersCount: Int,
         sensorSourceLabel: String,
         samples: [DriveSessionSample]
@@ -106,6 +119,8 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
         self.averageBPM = averageBPM
         self.maxBPM = maxBPM
         self.minBPM = minBPM
+        self.averageRPM = averageRPM
+        self.maxRPM = maxRPM
         self.cornersCount = cornersCount
         self.sensorSourceLabel = sensorSourceLabel
         self.samples = samples
@@ -153,6 +168,10 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
         let maxBPM = bpms.max()
         let minBPM = bpms.min()
 
+        let rpms = samples.compactMap(\.rpm)
+        let avgRPM = rpms.isEmpty ? nil : Int((Double(rpms.reduce(0, +)) / Double(rpms.count)).rounded())
+        let maxRPM = rpms.max()
+
         return DriveSessionRecord(
             title: title,
             startedAt: startedAt,
@@ -170,6 +189,8 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
             averageBPM: avgBPM,
             maxBPM: maxBPM,
             minBPM: minBPM,
+            averageRPM: avgRPM,
+            maxRPM: maxRPM,
             cornersCount: cornersCount,
             sensorSourceLabel: sensorSourceLabel,
             samples: samples

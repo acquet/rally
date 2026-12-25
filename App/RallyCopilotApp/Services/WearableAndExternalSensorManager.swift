@@ -9,12 +9,14 @@ import SwiftUI
 public enum BLESensorKind: String, Codable, Sendable {
     case fitbitOrHRM
     case externalGPS
+    case obdII
     case unknown
 
     public var labelFR: String {
         switch self {
         case .fitbitOrHRM: return "Bracelet / Cardio BLE"
         case .externalGPS: return "GPS Externe 10–25 Hz"
+        case .obdII: return "Boîtier OBD-II BLE"
         case .unknown: return "Capteur BLE"
         }
     }
@@ -23,6 +25,7 @@ public enum BLESensorKind: String, Codable, Sendable {
         switch self {
         case .fitbitOrHRM: return "heart.fill"
         case .externalGPS: return "antenna.radiowaves.left.and.right"
+        case .obdII: return "gauge.with.dots.needle.67percent"
         case .unknown: return "dot.radiowaves.left.and.right"
         }
     }
@@ -114,19 +117,53 @@ private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeriph
     private static var locationNavServiceUUID: CBUUID { CBUUID(string: "1819") }
     private static var raceBoxServiceUUID: CBUUID { CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E") }
     private static var raceBoxTxUUID: CBUUID { CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E") }
+    // Common BLE OBD-II ELM327 / Veepeak / Vgate / Carista / OBDLink services
+    private static var obdServiceUUIDs: [CBUUID] {
+        [
+            CBUUID(string: "FFF0"),
+            CBUUID(string: "FFE0"),
+            CBUUID(string: "18F0"),
+            CBUUID(string: "E7810A71-73AE-499D-8C15-FAA9AEF0C3F2"),
+        ]
+    }
+    private static var obdKnownWriteUUIDs: Set<CBUUID> {
+        [
+            CBUUID(string: "FFF2"),
+            CBUUID(string: "FFE1"),
+            CBUUID(string: "2AF1"),
+            CBUUID(string: "BEF8D6C9-9C21-4C9E-B632-BD58C1009F9F"),
+        ]
+    }
+    private static var obdKnownNotifyUUIDs: Set<CBUUID> {
+        [
+            CBUUID(string: "FFF1"),
+            CBUUID(string: "FFE1"),
+            CBUUID(string: "2AF0"),
+            CBUUID(string: "BEF8D6C9-9C21-4C9E-B632-BD58C1009F9F"),
+        ]
+    }
 
     private let queue = DispatchQueue(label: "com.rallycopilot.ble", qos: .userInitiated)
     private var central: CBCentralManager?
     private var knownPeripherals: [UUID: CBPeripheral] = [:]
     private var activePeripheral: CBPeripheral?
+    private var activeOBDPeripheral: CBPeripheral?
+    private var obdWriteChar: CBCharacteristic?
+    private var obdNotifyChar: CBCharacteristic?
+    private var obdRxBuffer: String = ""
+    private var obdPollTimer: DispatchSourceTimer?
+    private var obdInitStep: Int = 0
+    private var obdPollIndex: Int = 0
     private var pendingAutoConnectID: UUID?
     private var shouldStartScanWhenReady = false
 
     var onStateChange: (@Sendable (BLEConnectionState) -> Void)?
+    var onOBDStateChange: (@Sendable (BLEConnectionState) -> Void)?
     var onDiscoverDevice: (@Sendable (DiscoveredBLEDevice) -> Void)?
     var onHeartRate: (@Sendable (ParsedHeartRatePacket) -> Void)?
     var onBattery: (@Sendable (Int) -> Void)?
     var onRaceBox: (@Sendable (ParsedRaceBoxPacket) -> Void)?
+    var onOBDData: (@Sendable (ParsedOBDIIData) -> Void)?
 
     func ensureInitialized(autoConnectID: UUID?) {
         queue.async { [weak self] in
@@ -167,15 +204,20 @@ private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeriph
         }
     }
 
-    func connect(deviceID: UUID) {
+    func connect(deviceID: UUID, kind: BLESensorKind = .fitbitOrHRM) {
         queue.async { [weak self] in
             guard let self, let central = self.central, central.state == .poweredOn else { return }
             central.stopScan()
             if let peripheral = self.knownPeripherals[deviceID] ?? central.retrievePeripherals(withIdentifiers: [deviceID]).first {
-                self.activePeripheral = peripheral
                 peripheral.delegate = self
-                let name = peripheral.name ?? "Capteur BLE"
-                self.onStateChange?(.connecting(name: name))
+                let name = peripheral.name ?? kind.labelFR
+                if kind == .obdII {
+                    self.activeOBDPeripheral = peripheral
+                    self.onOBDStateChange?(.connecting(name: name))
+                } else {
+                    self.activePeripheral = peripheral
+                    self.onStateChange?(.connecting(name: name))
+                }
                 central.connect(peripheral, options: nil)
             }
         }
@@ -190,6 +232,61 @@ private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeriph
             self.activePeripheral = nil
             self.onStateChange?(.disconnected)
         }
+    }
+
+    func disconnectOBD() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopOBDPolling()
+            if let p = self.activeOBDPeripheral {
+                self.central?.cancelPeripheralConnection(p)
+            }
+            self.activeOBDPeripheral = nil
+            self.obdWriteChar = nil
+            self.obdNotifyChar = nil
+            self.obdRxBuffer = ""
+            self.onOBDStateChange?(.disconnected)
+        }
+    }
+
+    private func startOBDPolling() {
+        stopOBDPolling()
+        obdInitStep = 0
+        obdPollIndex = 0
+        obdRxBuffer = ""
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 0.35, repeating: .milliseconds(260))
+        timer.setEventHandler { [weak self] in
+            self?.sendNextOBDCommand()
+        }
+        timer.resume()
+        obdPollTimer = timer
+    }
+
+    private func stopOBDPolling() {
+        obdPollTimer?.cancel()
+        obdPollTimer = nil
+    }
+
+    private func sendNextOBDCommand() {
+        guard let peripheral = activeOBDPeripheral, let writeChar = obdWriteChar else { return }
+        let initCommands = ["ATZ\r", "ATE0\r", "ATL0\r", "ATS0\r", "ATSP0\r"]
+        let cmd: String
+        if obdInitStep < initCommands.count {
+            cmd = initCommands[obdInitStep]
+            obdInitStep += 1
+        } else {
+            let mod = obdPollIndex % 8
+            obdPollIndex += 1
+            switch mod {
+            case 0, 2, 4, 6: cmd = "010D\r" // speed km/h
+            case 1, 3, 5: cmd = "010C\r"    // RPM
+            default: cmd = (obdPollIndex % 16 == 0) ? "0105\r" : "0111\r" // coolant or throttle
+            }
+        }
+        guard let payload = cmd.data(using: .ascii) else { return }
+        let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.writeWithoutResponse) ? .withoutResponse : .write
+        peripheral.writeValue(payload, for: writeChar, type: writeType)
     }
 
     // MARK: - CBCentralManagerDelegate
@@ -235,14 +332,18 @@ private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeriph
 
         let isRaceBox = serviceUUIDs.contains(Self.raceBoxServiceUUID)
             || lower.contains("racebox") || lower.contains("gps") || lower.contains("ublox") || lower.contains("garmin glo")
+        let isOBD = serviceUUIDs.contains(where: { Self.obdServiceUUIDs.contains($0) })
+            || lower.contains("obd") || lower.contains("elm") || lower.contains("veepeak")
+            || lower.contains("vgate") || lower.contains("icar") || lower.contains("carista")
+            || lower.contains("obdlink") || lower.contains("konnwei") || lower.contains("bafx")
         let isHR = serviceUUIDs.contains(Self.hrServiceUUID)
             || serviceUUIDs.contains(Self.locationNavServiceUUID)
             || lower.contains("fitbit") || lower.contains("charge") || lower.contains("inspire")
             || lower.contains("air") || lower.contains("versa") || lower.contains("sense")
             || lower.contains("polar") || lower.contains("wahoo") || lower.contains("hr")
 
-        guard isRaceBox || isHR else { return }
-        let kind: BLESensorKind = isRaceBox ? .externalGPS : .fitbitOrHRM
+        guard isRaceBox || isOBD || isHR else { return }
+        let kind: BLESensorKind = isOBD ? .obdII : (isRaceBox ? .externalGPS : .fitbitOrHRM)
         knownPeripherals[peripheral.identifier] = peripheral
         onDiscoverDevice?(DiscoveredBLEDevice(
             id: peripheral.identifier,
@@ -254,6 +355,11 @@ private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeriph
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         let name = peripheral.name ?? "Capteur BLE"
+        if activeOBDPeripheral?.identifier == peripheral.identifier {
+            onOBDStateChange?(.connected(name: name, kind: .obdII))
+            peripheral.discoverServices(Self.obdServiceUUIDs)
+            return
+        }
         let lower = name.lowercased()
         let kind: BLESensorKind = (lower.contains("racebox") || lower.contains("gps")) ? .externalGPS : .fitbitOrHRM
         onStateChange?(.connected(name: name, kind: kind))
@@ -265,6 +371,15 @@ private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeriph
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        if activeOBDPeripheral?.identifier == peripheral.identifier {
+            stopOBDPolling()
+            activeOBDPeripheral = nil
+            obdWriteChar = nil
+            obdNotifyChar = nil
+            obdRxBuffer = ""
+            onOBDStateChange?(.disconnected)
+            return
+        }
         if activePeripheral?.identifier == peripheral.identifier {
             activePeripheral = nil
         }
@@ -272,6 +387,12 @@ private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeriph
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        if activeOBDPeripheral?.identifier == peripheral.identifier {
+            stopOBDPolling()
+            activeOBDPeripheral = nil
+            onOBDStateChange?(.disconnected)
+            return
+        }
         if activePeripheral?.identifier == peripheral.identifier {
             activePeripheral = nil
         }
@@ -282,6 +403,12 @@ private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeriph
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard let services = peripheral.services else { return }
+        if activeOBDPeripheral?.identifier == peripheral.identifier {
+            for svc in services where Self.obdServiceUUIDs.contains(svc.uuid) {
+                peripheral.discoverCharacteristics(nil, for: svc)
+            }
+            return
+        }
         for svc in services {
             if svc.uuid == Self.hrServiceUUID {
                 peripheral.discoverCharacteristics([Self.hrMeasurementUUID], for: svc)
@@ -295,6 +422,23 @@ private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeriph
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard let chars = service.characteristics else { return }
+        if activeOBDPeripheral?.identifier == peripheral.identifier {
+            for ch in chars {
+                let canNotify = ch.properties.contains(.notify) || ch.properties.contains(.indicate)
+                let canWrite = ch.properties.contains(.write) || ch.properties.contains(.writeWithoutResponse)
+                if obdNotifyChar == nil && (Self.obdKnownNotifyUUIDs.contains(ch.uuid) || canNotify) && canNotify {
+                    obdNotifyChar = ch
+                    peripheral.setNotifyValue(true, for: ch)
+                }
+                if obdWriteChar == nil && (Self.obdKnownWriteUUIDs.contains(ch.uuid) || canWrite) && canWrite {
+                    obdWriteChar = ch
+                }
+            }
+            if obdWriteChar != nil {
+                startOBDPolling()
+            }
+            return
+        }
         for ch in chars {
             if ch.uuid == Self.hrMeasurementUUID || ch.uuid == Self.raceBoxTxUUID {
                 peripheral.setNotifyValue(true, for: ch)
@@ -306,6 +450,24 @@ private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeriph
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard let data = characteristic.value else { return }
+        if activeOBDPeripheral?.identifier == peripheral.identifier {
+            if let chunk = String(data: data, encoding: .ascii) ?? String(data: data, encoding: .utf8) {
+                obdRxBuffer.append(chunk)
+                if obdRxBuffer.count > 1024 {
+                    obdRxBuffer = String(obdRxBuffer.suffix(256))
+                }
+                if obdRxBuffer.contains(">") {
+                    let frames = obdRxBuffer.split(separator: ">", omittingEmptySubsequences: true)
+                    for frame in frames {
+                        if let parsed = ExternalSensorParsers.parseOBDResponse(String(frame)) {
+                            onOBDData?(parsed)
+                        }
+                    }
+                    obdRxBuffer = ""
+                }
+            }
+            return
+        }
         if characteristic.uuid == Self.hrMeasurementUUID {
             if let parsed = ExternalSensorParsers.parseHeartRateMeasurement(data) {
                 onHeartRate?(parsed)
@@ -331,14 +493,20 @@ public final class WearableAndExternalSensorManager {
     private let pump = BLECentralPump()
 
     public var connectionState: BLEConnectionState = .disconnected
+    public var obdConnectionState: BLEConnectionState = .disconnected
     public var discoveredDevices: [DiscoveredBLEDevice] = []
     public var latestBPM: Int?
     public var latestHRVms: Double?
     public var latestBatteryPercent: Int?
     public var latestSensorContact: Bool?
     public var latestExternalGForce: Vector3D?
+    public var latestOBDRPM: Int?
+    public var latestOBDSpeedKmh: Int?
+    public var latestOBDThrottlePercent: Double?
+    public var latestOBDCoolantTempC: Int?
     public var externalFixCount: Int = 0
     public var isDemoBiometricsEnabled: Bool = false
+    public var isDemoOBDEnabled: Bool = false
 
     public var maxHeartRateBPM: Int = {
         let saved = UserDefaults.standard.integer(forKey: maxBPMKey)
@@ -355,11 +523,17 @@ public final class WearableAndExternalSensorManager {
 
     public var onBiometricsUpdate: (@MainActor (Int, Double?) -> Void)?
     public var onExternalGPSFix: (@MainActor (GPSFix, Vector3D?) -> Void)?
+    public var onOBDSpeedUpdate: (@MainActor (Double, Date) -> Void)?
 
     public init() {
         pump.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
                 self?.connectionState = state
+            }
+        }
+        pump.onOBDStateChange = { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.obdConnectionState = state
             }
         }
         pump.onDiscoverDevice = { [weak self] device in
@@ -394,6 +568,18 @@ public final class WearableAndExternalSensorManager {
                 self.onExternalGPSFix?(pkt.fix, pkt.gForce)
             }
         }
+        pump.onOBDData = { [weak self] pkt in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let rpm = pkt.rpm { self.latestOBDRPM = rpm }
+                if let spd = pkt.speedKmh {
+                    self.latestOBDSpeedKmh = spd
+                    self.onOBDSpeedUpdate?(Double(spd) / 3.6, Date())
+                }
+                if let thr = pkt.throttlePercent { self.latestOBDThrottlePercent = thr }
+                if let tmp = pkt.coolantTempC { self.latestOBDCoolantTempC = tmp }
+            }
+        }
     }
 
     public func prepareIfPreviouslyPaired() {
@@ -413,8 +599,10 @@ public final class WearableAndExternalSensorManager {
     }
 
     public func connect(to device: DiscoveredBLEDevice) {
-        UserDefaults.standard.set(device.id.uuidString, forKey: Self.lastDeviceKey)
-        pump.connect(deviceID: device.id)
+        if device.kind != .obdII {
+            UserDefaults.standard.set(device.id.uuidString, forKey: Self.lastDeviceKey)
+        }
+        pump.connect(deviceID: device.id, kind: device.kind)
     }
 
     public func disconnect() {
@@ -425,5 +613,13 @@ public final class WearableAndExternalSensorManager {
         latestSensorContact = nil
         latestExternalGForce = nil
         pump.disconnect()
+    }
+
+    public func disconnectOBD() {
+        latestOBDRPM = nil
+        latestOBDSpeedKmh = nil
+        latestOBDThrottlePercent = nil
+        latestOBDCoolantTempC = nil
+        pump.disconnectOBD()
     }
 }

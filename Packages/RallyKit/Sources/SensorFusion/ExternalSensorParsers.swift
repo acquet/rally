@@ -34,6 +34,39 @@ public struct ParsedRaceBoxPacket: Hashable, Sendable {
     }
 }
 
+public struct ParsedOBDIIData: Hashable, Sendable {
+    public var rpm: Int?
+    public var speedKmh: Int?
+    public var engineLoadPercent: Double?
+    public var throttlePercent: Double?
+    public var coolantTempC: Int?
+    public var oilTempC: Int?
+    public var intakeTempC: Int?
+
+    public init(
+        rpm: Int? = nil,
+        speedKmh: Int? = nil,
+        engineLoadPercent: Double? = nil,
+        throttlePercent: Double? = nil,
+        coolantTempC: Int? = nil,
+        oilTempC: Int? = nil,
+        intakeTempC: Int? = nil
+    ) {
+        self.rpm = rpm
+        self.speedKmh = speedKmh
+        self.engineLoadPercent = engineLoadPercent
+        self.throttlePercent = throttlePercent
+        self.coolantTempC = coolantTempC
+        self.oilTempC = oilTempC
+        self.intakeTempC = intakeTempC
+    }
+
+    public var hasAnyValue: Bool {
+        rpm != nil || speedKmh != nil || engineLoadPercent != nil ||
+        throttlePercent != nil || coolantTempC != nil || oilTempC != nil || intakeTempC != nil
+    }
+}
+
 public enum ExternalSensorParsers {
     /// Decodes a standard Bluetooth SIG Heart Rate Measurement characteristic (`0x2A37`).
     /// Compatible with Google Fitbit (Charge 6 / Air when HR broadcast enabled), Polar, Garmin, Wahoo, etc.
@@ -152,6 +185,88 @@ public enum ExternalSensorParsers {
             z: Double(gZRaw) / 1000.0
         )
         return ParsedRaceBoxPacket(fix: fix, gForce: gForce)
+    }
+
+    /// Parses an ELM327 / OBD-II ASCII Mode 01 response (supports single or concatenated frames like `41 0C 1A F8`).
+    public static func parseOBDResponse(_ rawASCII: String) -> ParsedOBDIIData? {
+        let upper = rawASCII.uppercased()
+        if upper.contains("NO DATA")
+            || upper.contains("UNABLE")
+            || upper.contains("ERROR")
+            || upper.contains("SEARCHING")
+            || upper.contains("STOPPED")
+            || upper.contains("?") {
+            return nil
+        }
+
+        let hexOnly = upper.filter { ($0 >= "0" && $0 <= "9") || ($0 >= "A" && $0 <= "F") }
+        let chars = Array(hexOnly)
+        guard chars.count >= 6, chars.count % 2 == 0 else { return nil }
+
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(chars.count / 2)
+        var idx = 0
+        while idx + 1 < chars.count {
+            let pair = String([chars[idx], chars[idx + 1]])
+            guard let b = UInt8(pair, radix: 16) else { return nil }
+            bytes.append(b)
+            idx += 2
+        }
+
+        var result = ParsedOBDIIData()
+        var i = 0
+        while i + 2 < bytes.count {
+            guard bytes[i] == 0x41 else {
+                i += 1
+                continue
+            }
+            let pid = bytes[i + 1]
+            switch pid {
+            case 0x0C: // Engine RPM (2 bytes)
+                if i + 3 < bytes.count {
+                    let rpm = (Int(bytes[i + 2]) * 256 + Int(bytes[i + 3])) / 4
+                    if rpm >= 0 && rpm <= 16_000 {
+                        result.rpm = rpm
+                    }
+                    i += 4
+                } else {
+                    i += 2
+                }
+            case 0x0D: // Vehicle Speed km/h (1 byte)
+                let spd = Int(bytes[i + 2])
+                if spd >= 0 && spd <= 360 {
+                    result.speedKmh = spd
+                }
+                i += 3
+            case 0x04: // Calculated engine load %
+                result.engineLoadPercent = Double(bytes[i + 2]) * 100.0 / 255.0
+                i += 3
+            case 0x11: // Throttle position %
+                result.throttlePercent = Double(bytes[i + 2]) * 100.0 / 255.0
+                i += 3
+            case 0x05: // Coolant temperature °C
+                let temp = Int(bytes[i + 2]) - 40
+                if temp >= -40 && temp <= 215 {
+                    result.coolantTempC = temp
+                }
+                i += 3
+            case 0x0F: // Intake air temperature °C
+                let temp = Int(bytes[i + 2]) - 40
+                if temp >= -40 && temp <= 215 {
+                    result.intakeTempC = temp
+                }
+                i += 3
+            case 0x5C: // Engine oil temperature °C
+                let temp = Int(bytes[i + 2]) - 40
+                if temp >= -40 && temp <= 215 {
+                    result.oilTempC = temp
+                }
+                i += 3
+            default:
+                i += 2
+            }
+        }
+        return result.hasAnyValue ? result : nil
     }
 
     // MARK: - Little-Endian Helpers

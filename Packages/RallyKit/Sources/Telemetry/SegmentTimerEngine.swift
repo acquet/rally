@@ -55,6 +55,38 @@ public enum SegmentTimingState: Hashable, Sendable {
     case finished(run: SegmentRun)
 }
 
+public struct GhostPose: Hashable, Sendable {
+    public var coordinate: GeoCoordinate
+    public var headingDegrees: Double
+    public var distanceMeters: Double
+    public var speedMPS: Double
+
+    public init(coordinate: GeoCoordinate, headingDegrees: Double, distanceMeters: Double, speedMPS: Double) {
+        self.coordinate = coordinate
+        self.headingDegrees = headingDegrees
+        self.distanceMeters = distanceMeters
+        self.speedMPS = speedMPS
+    }
+}
+
+public enum SectorSplitState: Hashable, Sendable {
+    case pending
+    case active
+    case completed(durationSeconds: Double, deltaToPBSeconds: Double?, isBestEver: Bool)
+}
+
+public struct SectorSplitSummary: Identifiable, Hashable, Sendable {
+    public var id: Int
+    public var label: String
+    public var state: SectorSplitState
+
+    public init(id: Int, label: String, state: SectorSplitState) {
+        self.id = id
+        self.label = label
+        self.state = state
+    }
+}
+
 // MARK: - Live Segment Timer & Telemetry Manager
 
 /// Tracks live geodesic Start/Split/Finish crossings, computes distance-reindexed live delta
@@ -79,6 +111,8 @@ public struct SegmentTimerEngine: Sendable {
     private var peakAccelG: Double = 0.0
     private var isStandingArmed: Bool = false
     public private(set) var isRunning: Bool = false
+    public var completedSplitTimesSeconds: [Double] { splitTimes }
+    public var currentSectorIndex: Int { nextSplitIndex }
 
     public init(
         segment: Segment,
@@ -257,6 +291,149 @@ public struct SegmentTimerEngine: Sendable {
                 aVertMPS2: firstSample.aVertMPS2
             ),
         ]
+    }
+
+    /// Immediately starts timing manually at the supplied sample (bypassing Start gate crossing).
+    public mutating func manualStart(at sample: TimedTrackSample) -> SegmentTimingState {
+        if isRunning, let tStart = startTime {
+            let elapsed = max(0.0, sample.timestamp.timeIntervalSince(tStart))
+            let delta = Self.distanceReindexedDelta(currentS: cumulativeDistance, currentElapsed: elapsed, referenceRun: referencePBRun)
+            return .running(elapsedSeconds: elapsed, currentDistanceMeters: cumulativeDistance, liveDeltaToPBSeconds: delta)
+        }
+        previousSample = sample
+        beginRun(at: sample.timestamp, firstSample: sample, distanceOffset: 0.0)
+        return .running(elapsedSeconds: 0.0, currentDistanceMeters: 0.0, liveDeltaToPBSeconds: 0.0)
+    }
+
+    /// Immediately finishes an active run manually at the supplied sample (bypassing Finish gate crossing).
+    public mutating func manualFinish(at sample: TimedTrackSample) -> SegmentTimingState? {
+        guard isRunning, let tStart = startTime else { return nil }
+        let stepDist = previousSample.map { GeoMath.haversineDistance(from: $0.coordinate, to: sample.coordinate) } ?? 0.0
+        let finalDist = max(cumulativeDistance + stepDist, 0.0)
+        let totalTime = max(0.05, sample.timestamp.timeIntervalSince(tStart))
+
+        recordedSamples.append(RunTelemetrySample(
+            timestampOffsetSeconds: totalTime,
+            s: finalDist,
+            latitude: sample.coordinate.latitude,
+            longitude: sample.coordinate.longitude,
+            altitude: sample.coordinate.altitude,
+            speedMPS: sample.speedMPS,
+            aLongMPS2: sample.aLongMPS2,
+            aLatMPS2: sample.aLatMPS2,
+            aVertMPS2: sample.aVertMPS2
+        ))
+        maxSpeedMPS = max(maxSpeedMPS, sample.speedMPS)
+
+        let run = SegmentRun(
+            segmentId: segment.id,
+            startedAt: tStart,
+            vehicleProfileId: vehicleProfileId,
+            gripProfileId: gripProfileId,
+            totalTimeSeconds: totalTime,
+            splitTimesSeconds: splitTimes,
+            distanceMeters: finalDist,
+            averageSpeedMPS: finalDist / totalTime,
+            maxSpeedMPS: maxSpeedMPS,
+            peakLateralG: peakLatG,
+            peakBrakingG: peakBrakeG,
+            peakAccelG: peakAccelG,
+            samples: recordedSamples
+        )
+        isRunning = false
+        previousSample = sample
+        return .finished(run: run)
+    }
+
+    /// Live S1..SN sector split summaries comparing completed sectors against reference PB and best-ever sectors.
+    public func sectorSummaries(bestSectorDurations: [Double] = []) -> [SectorSplitSummary] {
+        let sectorCount = max(1, segment.splitGates.count + 1)
+        let pbSplits = referencePBRun?.splitTimesSeconds ?? []
+        var summaries: [SectorSplitSummary] = []
+        summaries.reserveCapacity(sectorCount)
+
+        for idx in 0..<sectorCount {
+            let label = "S\(idx + 1)"
+            if idx < splitTimes.count {
+                let prevT = idx == 0 ? 0.0 : splitTimes[idx - 1]
+                let dur = max(0.0, splitTimes[idx] - prevT)
+                var delta: Double?
+                if idx < pbSplits.count {
+                    let prevPB = idx == 0 ? 0.0 : pbSplits[idx - 1]
+                    delta = dur - max(0.0, pbSplits[idx] - prevPB)
+                }
+                let isBest = idx < bestSectorDurations.count ? (dur <= bestSectorDurations[idx] + 0.02) : false
+                summaries.append(SectorSplitSummary(
+                    id: idx + 1,
+                    label: label,
+                    state: .completed(durationSeconds: dur, deltaToPBSeconds: delta, isBestEver: isBest)
+                ))
+            } else if isRunning && idx == splitTimes.count {
+                summaries.append(SectorSplitSummary(id: idx + 1, label: label, state: .active))
+            } else {
+                summaries.append(SectorSplitSummary(id: idx + 1, label: label, state: .pending))
+            }
+        }
+        return summaries
+    }
+
+    /// Interpolates the ghost vehicle pose along a reference PB run at the given elapsed time.
+    public static func interpolateGhostPose(atElapsedSeconds t: Double, in samples: [RunTelemetrySample]) -> GhostPose? {
+        guard samples.count >= 2 else { return nil }
+        if t <= samples[0].timestampOffsetSeconds {
+            let a = samples[0]
+            let b = samples[1]
+            let proj = LocalENUProjection(origin: GeoCoordinate(latitude: a.latitude, longitude: a.longitude))
+            let enu = proj.toENU(GeoCoordinate(latitude: b.latitude, longitude: b.longitude))
+            let hdg = GeoMath.compassHeadingDegrees(eastDelta: enu.east, northDelta: enu.north)
+            return GhostPose(
+                coordinate: GeoCoordinate(latitude: a.latitude, longitude: a.longitude, altitude: a.altitude),
+                headingDegrees: hdg,
+                distanceMeters: a.s,
+                speedMPS: a.speedMPS
+            )
+        }
+        if t >= samples[samples.count - 1].timestampOffsetSeconds {
+            let a = samples[samples.count - 2]
+            let b = samples[samples.count - 1]
+            let proj = LocalENUProjection(origin: GeoCoordinate(latitude: a.latitude, longitude: a.longitude))
+            let enu = proj.toENU(GeoCoordinate(latitude: b.latitude, longitude: b.longitude))
+            let hdg = GeoMath.compassHeadingDegrees(eastDelta: enu.east, northDelta: enu.north)
+            return GhostPose(
+                coordinate: GeoCoordinate(latitude: b.latitude, longitude: b.longitude, altitude: b.altitude),
+                headingDegrees: hdg,
+                distanceMeters: b.s,
+                speedMPS: b.speedMPS
+            )
+        }
+
+        var lo = 0
+        var hi = samples.count - 1
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if samples[mid].timestampOffsetSeconds <= t { lo = mid } else { hi = mid }
+        }
+        let a = samples[lo]
+        let b = samples[hi]
+        let dt = b.timestampOffsetSeconds - a.timestampOffsetSeconds
+        let frac = dt > 1e-9 ? (t - a.timestampOffsetSeconds) / dt : 0.0
+        let lat = a.latitude + frac * (b.latitude - a.latitude)
+        let lon = a.longitude + frac * (b.longitude - a.longitude)
+        let alt: Double? = {
+            if let aAlt = a.altitude, let bAlt = b.altitude { return aAlt + frac * (bAlt - aAlt) }
+            return a.altitude ?? b.altitude
+        }()
+        let dist = a.s + frac * (b.s - a.s)
+        let spd = a.speedMPS + frac * (b.speedMPS - a.speedMPS)
+        let proj = LocalENUProjection(origin: GeoCoordinate(latitude: a.latitude, longitude: a.longitude))
+        let enu = proj.toENU(GeoCoordinate(latitude: b.latitude, longitude: b.longitude))
+        let hdg = GeoMath.compassHeadingDegrees(eastDelta: enu.east, northDelta: enu.north)
+        return GhostPose(
+            coordinate: GeoCoordinate(latitude: lat, longitude: lon, altitude: alt),
+            headingDegrees: hdg,
+            distanceMeters: dist,
+            speedMPS: spd
+        )
     }
 
     // MARK: - Distance-Reindexed Delta, PB & Best Theoretical Analytics

@@ -227,6 +227,8 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
     public var showHeartRateWidget: Bool
     public var showHeartRateZoneBar: Bool
     public var showCornerSequenceStrip: Bool
+    public var showOBDWidget: Bool
+    public var showNearbyRallyStagesOnMap: Bool
 
     public init(
         mapTemplate: MapTemplateStyle = .standard3D,
@@ -250,7 +252,9 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
         showTraffic: Bool = true,
         showHeartRateWidget: Bool = true,
         showHeartRateZoneBar: Bool = true,
-        showCornerSequenceStrip: Bool = true
+        showCornerSequenceStrip: Bool = true,
+        showOBDWidget: Bool = true,
+        showNearbyRallyStagesOnMap: Bool = true
     ) {
         self.mapTemplate = mapTemplate
         self.accentTheme = accentTheme
@@ -274,6 +278,8 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
         self.showHeartRateWidget = showHeartRateWidget
         self.showHeartRateZoneBar = showHeartRateZoneBar
         self.showCornerSequenceStrip = showCornerSequenceStrip
+        self.showOBDWidget = showOBDWidget
+        self.showNearbyRallyStagesOnMap = showNearbyRallyStagesOnMap
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -282,6 +288,7 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
         case showTurnByTurnStrip, showEnsuiteStrip, showTelemetryStrip, showGForceWidget
         case showCompassPill, showProgressBar, showChronoStrip, showCornerSeverityColors, showTraffic
         case showHeartRateWidget, showHeartRateZoneBar, showCornerSequenceStrip
+        case showOBDWidget, showNearbyRallyStagesOnMap
     }
 
     public init(from decoder: Decoder) throws {
@@ -308,6 +315,8 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
         showHeartRateWidget = try c.decodeIfPresent(Bool.self, forKey: .showHeartRateWidget) ?? true
         showHeartRateZoneBar = try c.decodeIfPresent(Bool.self, forKey: .showHeartRateZoneBar) ?? true
         showCornerSequenceStrip = try c.decodeIfPresent(Bool.self, forKey: .showCornerSequenceStrip) ?? true
+        showOBDWidget = try c.decodeIfPresent(Bool.self, forKey: .showOBDWidget) ?? true
+        showNearbyRallyStagesOnMap = try c.decodeIfPresent(Bool.self, forKey: .showNearbyRallyStagesOnMap) ?? true
     }
 
     // Presets
@@ -333,7 +342,9 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
         showTraffic: true,
         showHeartRateWidget: true,
         showHeartRateZoneBar: true,
-        showCornerSequenceStrip: true
+        showCornerSequenceStrip: true,
+        showOBDWidget: true,
+        showNearbyRallyStagesOnMap: true
     )
 
     public static let rallyPro = HUDCustomizationConfig(
@@ -358,7 +369,9 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
         showTraffic: false,
         showHeartRateWidget: true,
         showHeartRateZoneBar: true,
-        showCornerSequenceStrip: true
+        showCornerSequenceStrip: true,
+        showOBDWidget: true,
+        showNearbyRallyStagesOnMap: true
     )
 
     public static let minimalOLED = HUDCustomizationConfig(
@@ -383,7 +396,9 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
         showTraffic: false,
         showHeartRateWidget: false,
         showHeartRateZoneBar: false,
-        showCornerSequenceStrip: false
+        showCornerSequenceStrip: false,
+        showOBDWidget: false,
+        showNearbyRallyStagesOnMap: false
     )
 
     public static func load() -> HUDCustomizationConfig {
