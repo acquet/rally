@@ -1590,7 +1590,7 @@ struct WazeNavigationView: View {
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
-            .frame(minWidth: 96)
+            .frame(width: 138)
             .background(cardBgColor, in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(shiftColor.opacity(0.65), lineWidth: 1.2))
             .shadow(color: .black.opacity(0.5), radius: 4)

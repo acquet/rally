@@ -97,6 +97,13 @@ final class RallyCopilotUITests: XCTestCase {
             mapSegment.tap()
             sleep(2)
             captureScreenshot(named: "08_discovery_speciales_map", outputDir: screenshotOutputDir)
+
+            let vaucluseChip = app.buttons["discoveryFilter_Vaucluse (84)"]
+            if vaucluseChip.waitForExistence(timeout: 3.0) {
+                vaucluseChip.tap()
+                sleep(2)
+                captureScreenshot(named: "08b_discovery_vaucluse_map", outputDir: screenshotOutputDir)
+            }
         }
 
         // 6. Settings (verify Studio Neural Voice, GPS street-name mute toggle & Intercom Chime)

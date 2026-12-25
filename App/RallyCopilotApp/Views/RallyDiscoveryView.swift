@@ -13,6 +13,7 @@ struct RallyDiscoveryView: View {
 
     enum StageFilter: String, CaseIterable, Identifiable {
         case all = "Tous"
+        case vaucluse = "Vaucluse (84)"
         case specialStage = "Spéciales ES"
         case publicTrack = "Pistes / Circuits"
         case mountainPass = "Cols"
@@ -20,6 +21,8 @@ struct RallyDiscoveryView: View {
         case gravel = "Terre"
         var id: String { rawValue }
     }
+
+    private static let isleSurLaSorgueCoord = GeoCoordinate(latitude: 43.9194, longitude: 5.0514)
 
     @Bindable var appState: RallyAppState
     @State private var viewMode: ViewMode = .list
@@ -49,6 +52,11 @@ struct RallyDiscoveryView: View {
 
         switch selectedFilter {
         case .all: break
+        case .vaucluse:
+            list = list.filter {
+                $0.department == "84"
+                    || GeoMath.haversineDistance(from: Self.isleSurLaSorgueCoord, to: $0.startCoordinate) <= 85_000.0
+            }
         case .specialStage: list = list.filter { $0.category == .specialStage }
         case .publicTrack: list = list.filter { $0.category == .publicTrack }
         case .mountainPass: list = list.filter { $0.category == .mountainPass }
@@ -68,7 +76,8 @@ struct RallyDiscoveryView: View {
             }
         }
 
-        if let origin = userCoord {
+        let sortOrigin: GeoCoordinate? = (selectedFilter == .vaucluse) ? Self.isleSurLaSorgueCoord : userCoord
+        if let origin = sortOrigin {
             list.sort {
                 GeoMath.haversineDistance(from: origin, to: $0.startCoordinate) <
                 GeoMath.haversineDistance(from: origin, to: $1.startCoordinate)
@@ -124,6 +133,14 @@ struct RallyDiscoveryView: View {
                                 let active = (selectedFilter == f)
                                 Button {
                                     selectedFilter = f
+                                    if f == .vaucluse {
+                                        mapCameraPosition = .region(
+                                            MKCoordinateRegion(
+                                                center: CLLocationCoordinate2D(latitude: 43.96, longitude: 5.05),
+                                                span: MKCoordinateSpan(latitudeDelta: 0.95, longitudeDelta: 1.05)
+                                            )
+                                        )
+                                    }
                                 } label: {
                                     Text(f.rawValue)
                                         .font(.caption.bold())
@@ -136,6 +153,7 @@ struct RallyDiscoveryView: View {
                                         )
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityIdentifier("discoveryFilter_\(f.rawValue)")
                             }
                         }
                         .padding(.horizontal, 12)
@@ -406,7 +424,14 @@ struct RallyDiscoveryView: View {
         }
         .mapStyle(.standard(elevation: .realistic, emphasis: .muted))
         .onAppear {
-            if let origin = userCoord {
+            if selectedFilter == .vaucluse {
+                mapCameraPosition = .region(
+                    MKCoordinateRegion(
+                        center: CLLocationCoordinate2D(latitude: 43.96, longitude: 5.05),
+                        span: MKCoordinateSpan(latitudeDelta: 0.95, longitudeDelta: 1.05)
+                    )
+                )
+            } else if let origin = userCoord {
                 mapCameraPosition = .region(
                     MKCoordinateRegion(
                         center: CLLocationCoordinate2D(latitude: origin.latitude, longitude: origin.longitude),
