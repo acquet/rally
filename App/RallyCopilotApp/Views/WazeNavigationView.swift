@@ -1566,6 +1566,7 @@ struct WazeNavigationView: View {
             .background(cardBgColor, in: Capsule())
             .overlay(Capsule().stroke(zoneColor.opacity(0.65), lineWidth: 1.3))
             .shadow(color: .black.opacity(0.5), radius: 4)
+            .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("heartRateHUDWidget")
@@ -1922,7 +1923,7 @@ struct WazeNavigationView: View {
     // MARK: - Dedicated Landscape Cockpit Layout (Horizontal Dashboard Mount)
 
     private func landscapeCockpitOverlay(width: CGFloat, isFreeRide: Bool) -> some View {
-        let leftWidth = min(340.0, max(250.0, width * 0.42))
+        let leftWidth = min(300.0, max(240.0, width * 0.37))
         return HStack(alignment: .top, spacing: 10) {
             // Left Panel: Rally Call, Weather, Chrono, 3-Corner Horizon & Alerts
             VStack(alignment: .leading, spacing: 6) {
@@ -2000,9 +2001,41 @@ struct WazeNavigationView: View {
 
                 Spacer(minLength: 4)
 
-                HStack(alignment: .bottom, spacing: 8) {
-                    Spacer(minLength: 0)
-                    speedClusterView
+                HStack(alignment: .bottom, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        if (appState.hudConfig.showHeartRateWidget && appState.currentBPM != nil)
+                            || (appState.hudConfig.showOBDWidget && appState.currentOBDRPM != nil) {
+                            HStack(spacing: 6) {
+                                if appState.hudConfig.showHeartRateWidget, let bpm = appState.currentBPM {
+                                    heartRateHUDWidget(bpm: bpm)
+                                }
+                                if appState.hudConfig.showOBDWidget, let rpm = appState.currentOBDRPM {
+                                    obdRPMHUDWidget(rpm: rpm)
+                                }
+                            }
+                        }
+                        HStack(alignment: .bottom, spacing: 8) {
+                            VStack(spacing: -2) {
+                                Text("\(appState.currentSpeedKmh)")
+                                    .font(.system(size: 22, weight: .black, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(appState.isOverSpeedLimit ? .red : .white)
+                                Text("km/h")
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(width: 56, height: 56)
+                            .background(cardBgColor, in: Circle())
+                            .overlay(Circle().stroke(appState.isOverSpeedLimit ? Color.red : accentColor, lineWidth: 2))
+
+                            if appState.hudConfig.showSpeedLimitSign, let limit = appState.currentSpeedLimitKmh {
+                                speedLimitSign(limit: limit, size: 40)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
                     VStack(alignment: .trailing, spacing: 6) {
                         HStack(spacing: 6) {
                             if shouldShowRecenterButton {
@@ -2029,16 +2062,19 @@ struct WazeNavigationView: View {
                             .buttonStyle(.plain)
                         }
 
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             if !isFreeRide {
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(formatDuration(appState.remainingDurationSeconds))
-                                        .font(.subheadline.weight(.black).monospacedDigit())
+                                        .font(.caption.weight(.black).monospacedDigit())
                                         .foregroundStyle(.green)
+                                        .lineLimit(1)
                                     Text(formatDistance(appState.remainingDistanceMeters))
-                                        .font(.caption2.bold().monospacedDigit())
+                                        .font(.system(size: 10, weight: .bold).monospacedDigit())
                                         .foregroundStyle(.white)
+                                        .lineLimit(1)
                                 }
+                                .fixedSize(horizontal: true, vertical: false)
                             }
                             Button {
                                 if isFreeRide {
@@ -2050,7 +2086,8 @@ struct WazeNavigationView: View {
                                 Label("Arrêter", systemImage: "stop.fill")
                                     .font(.caption.bold())
                                     .lineLimit(1)
-                                    .padding(.horizontal, 12)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 10)
                                     .padding(.vertical, 8)
                             }
                             .buttonStyle(.borderedProminent)
@@ -2062,6 +2099,7 @@ struct WazeNavigationView: View {
                         .background(cardBgColor, in: RoundedRectangle(cornerRadius: 16))
                         .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.18), lineWidth: cardStrokeWidth))
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .frame(maxWidth: .infinity)
