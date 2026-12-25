@@ -70,6 +70,21 @@ final class RallyCopilotUITests: XCTestCase {
         stopButton.tap()
         XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0))
 
+        // 4b. Reproduce exact user bug: Itinéraires -> Simuler (Col de Turini) with REAL Studio Neural AVAudioPlayer playback!
+        let routesTab = app.tabBars.buttons["Itinéraires"]
+        XCTAssertTrue(routesTab.waitForExistence(timeout: 4.0), "'Itinéraires' tab must exist")
+        routesTab.tap()
+        let simSavedRouteBtn = app.buttons["simulateSavedRouteButton"]
+        XCTAssertTrue(simSavedRouteBtn.waitForExistence(timeout: 5.0), "'simulateSavedRouteButton' must exist")
+        simSavedRouteBtn.tap()
+        dismissSystemAlertsIfPresent()
+        // Wait 6 seconds past the 2-second crash mark while Studio Neural MP3 clips load, stitch, play & complete!
+        sleep(6)
+        XCTAssertTrue(stopButton.exists, "App must NOT crash during Col de Turini Studio audio simulation")
+        captureScreenshot(named: "06_turini_saved_route_sim", outputDir: screenshotOutputDir)
+        stopButton.tap()
+        XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0))
+
         // 5. Settings (verify Studio Neural Voice, GPS street-name mute toggle & Intercom Chime)
         let settingsBtn = app.buttons["settingsButton"]
         if settingsBtn.waitForExistence(timeout: 4.0) {

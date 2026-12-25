@@ -278,6 +278,7 @@ struct SavedRoutesView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(accent)
+                .accessibilityIdentifier("simulateSavedRouteButton")
             }
         }
         .padding(14)

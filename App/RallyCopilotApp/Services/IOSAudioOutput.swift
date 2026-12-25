@@ -11,27 +11,28 @@ public struct InstalledVoiceOption: Identifiable, Hashable, Sendable {
 }
 
 /// iOS Studio Neural Clip-Stitcher + upgraded `AVSpeechSynthesizer` fallback co-driver output.
-/// - Primary engine: zero-latency gapless playback of 54 bundled French neural studio clips
-///   (`fr-FR-HenriNeural`) stitched into ONE contiguous PCM buffer with silence trimming,
-///   6 ms smooth fades, natural French rally cadence, and optional intercom chime before P0 calls.
+/// - Primary engine: crash-proof `AVAudioPlayer(data:)` playing a single in-memory 24 kHz mono
+///   WAV stitched from 54 bundled French neural studio clips (`fr-FR-HenriNeural`) with silence
+///   trimming, 6 ms smooth fades, natural French rally cadence, and optional intercom chime before P0 calls.
+///   Uses `nonisolated AVAudioPlayerDelegate` callbacks (zero Swift 6 CoreAudio queue-assertion crashes
+///   and zero `AVAudioEngine` graph exceptions on Bluetooth / CarPlay route switches).
 /// - Fallback engine (free-form user waypoints / Studio toggle OFF): `.spokenAudio` session with
 ///   debounced 1.8 s un-ducking, novelty-voice filtering, crisp `0.48` diction rate, `1.0` pitch,
 ///   and bare rally digit expansion ("Gauche 4" -> "Gauche quatre").
 @MainActor
-public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynthesizerDelegate {
+public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
     private var isCategoryConfigured = false
 
-    // Gapless Studio Audio Engine (single engine for both clips and intercom chime!)
-    private var audioEngine: AVAudioEngine?
-    private var audioPlayer: AVAudioPlayerNode?
-    private var clipCache: [String: AVAudioPCMBuffer] = [:]
-    private var chimeBuffer: AVAudioPCMBuffer?
+    // Crash-proof in-memory WAV stitcher (single native 24 kHz mono format matching edge-tts MP3s)
+    private var studioPlayer: AVAudioPlayer?
+    private var studioPlayerID: ObjectIdentifier?
+    private var clipSamplesCache: [String: [Float]] = [:]
+    private var chimeSamplesCache: [Float]?
     private var isPlayingStudioClips: Bool = false
     private var studioPlaybackGeneration: Int = 0
     private var unduckWorkItem: DispatchWorkItem?
-    private let playbackFormat = AVAudioFormat(standardFormatWithSampleRate: 44_100.0, channels: 1)!
-    private let isUITestMode = ProcessInfo.processInfo.arguments.contains("-UITestMode")
+    private let studioSampleRate: Double = 24_000.0
 
     private static let excludedNoveltyNames: Set<String> = [
         "eddy", "flo", "grandma", "grandpa", "jacques", "reed", "rocko", "sandy",
@@ -49,7 +50,7 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
 
     public var isSpeaking: Bool {
         get async {
-            isPlayingStudioClips || synthesizer.isSpeaking
+            isPlayingStudioClips || (studioPlayer?.isPlaying ?? false) || synthesizer.isSpeaking
         }
     }
 
@@ -163,7 +164,7 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
         availableFrenchVoices().contains { $0.qualityRank >= 2 }
     }
 
-    // MARK: - Audio Session (.spokenAudio + A2DP, Zero HFP Muffle)
+    // MARK: - Audio Session (.playback + .spokenAudio, Valid on All iOS 17+ / A2DP / CarPlay)
 
     public func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
@@ -172,7 +173,7 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
                 try session.setCategory(
                     .playback,
                     mode: .spokenAudio,
-                    options: [.duckOthers, .allowBluetoothA2DP]
+                    options: [.duckOthers]
                 )
                 isCategoryConfigured = true
             }
@@ -193,11 +194,10 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
             stopPlaybackImmediately()
         }
 
-        let includeChime = isIntercomChimeEnabled && !isUITestMode && announcement.priority == .p0Critical
+        let includeChime = isIntercomChimeEnabled && announcement.priority == .p0Critical
 
-        // 1. Primary path: gapless bundled Studio Neural clip stitcher
+        // 1. Primary path: crash-proof in-memory WAV stitcher with bundled Studio Neural clips
         if isNeuralStudioVoiceEnabled
-            && !isUITestMode
             && !languageCode.lowercased().hasPrefix("en")
             && !announcement.clipTokens.isEmpty {
             if playStitchedStudioClips(tokens: announcement.clipTokens, includeChime: includeChime) {
@@ -206,9 +206,10 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
         }
 
         // 2. Fallback path: upgraded AVSpeechSynthesizer (free-form custom calls or Studio OFF)
-        var chimePlayed = false
-        if includeChime && !isUITestMode {
-            chimePlayed = playSingleBuffer(chimePCMBuffer())
+        if includeChime {
+            let chimeSamples = chimeSamples()
+            let wav = encodeWAVData(samples: chimeSamples, sampleRate: Int(studioSampleRate))
+            _ = playWAVData(wav)
         }
         let smoothText = normalizeNaturalFrenchProsody(announcement.text)
         let utterance = AVSpeechUtterance(string: smoothText)
@@ -217,7 +218,7 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
         let urgentBoost: Float = (announcement.wasCompressedForUrgency || announcement.priority == .p0Critical) ? 0.02 : 0.0
         utterance.rate = min(0.56, max(0.40, baseSpeechRate + urgentBoost))
         utterance.pitchMultiplier = 1.0
-        utterance.preUtteranceDelay = chimePlayed ? 0.14 : 0.0
+        utterance.preUtteranceDelay = includeChime ? 0.14 : 0.0
         utterance.postUtteranceDelay = 0.06
         synthesizer.speak(utterance)
     }
@@ -232,9 +233,8 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
         cancelPendingUnduck()
         configureAudioSession()
 
-        let includeChime = isIntercomChimeEnabled && !isUITestMode && priority == .p0Critical
+        let includeChime = isIntercomChimeEnabled && priority == .p0Critical
         if isNeuralStudioVoiceEnabled
-            && !isUITestMode
             && !languageCode.lowercased().hasPrefix("en")
             && !tokens.isEmpty {
             if playStitchedStudioClips(tokens: tokens, includeChime: includeChime) {
@@ -250,7 +250,7 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
         cancelPendingUnduck()
         configureAudioSession()
         stopPlaybackImmediately()
-        if isNeuralStudioVoiceEnabled && !isUITestMode {
+        if isNeuralStudioVoiceEnabled {
             let demoTokens = ["droite_4", "long", "sur", "gauche_2", "referme", "gros_frein"]
             if playStitchedStudioClips(tokens: demoTokens, includeChime: isIntercomChimeEnabled) {
                 return
@@ -284,109 +284,83 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
-        if let player = audioPlayer, player.isPlaying {
-            player.stop()
-        }
+        studioPlayer?.stop()
+        studioPlayer = nil
+        studioPlayerID = nil
         isPlayingStudioClips = false
     }
 
-    // MARK: - Gapless Studio Clip Stitcher (Silence-Trimmed Single PCM Buffer)
+    // MARK: - Crash-Proof In-Memory WAV Stitcher (`AVAudioPlayer(data:)`)
 
     private func playStitchedStudioClips(tokens: [String], includeChime: Bool) -> Bool {
-        var segments: [(buffer: AVAudioPCMBuffer, gapBeforeFrames: Int)] = []
-        let sr = playbackFormat.sampleRate
+        var stitched: [Float] = []
+        stitched.reserveCapacity(tokens.count * Int(studioSampleRate * 0.55))
 
-        if includeChime, let chime = chimePCMBuffer() {
-            segments.append((chime, 0))
+        if includeChime {
+            stitched.append(contentsOf: chimeSamples())
         }
 
         var loadedAny = false
         for token in tokens {
-            guard let buf = loadNormalizedClip(token: token) else {
+            guard let clip = loadNormalizedClipSamples(token: token) else {
                 // Missing token -> abort stitcher cleanly and fall back to full TTS sentence
                 return false
             }
-            let gapMs: Double
-            if segments.isEmpty {
-                gapMs = 0.0
-            } else if includeChime && segments.count == 1 {
-                gapMs = 80.0
-            } else if Self.rhythmPauseBeforeTokens.contains(token) || token.hasPrefix("dist_") {
-                gapMs = 110.0
-            } else {
-                gapMs = 55.0
+            if !stitched.isEmpty {
+                let gapMs: Double
+                if includeChime && !loadedAny {
+                    gapMs = 80.0
+                } else if Self.rhythmPauseBeforeTokens.contains(token) || token.hasPrefix("dist_") {
+                    gapMs = 110.0
+                } else {
+                    gapMs = 55.0
+                }
+                let gapFrames = Int(studioSampleRate * gapMs / 1000.0)
+                if gapFrames > 0 {
+                    stitched.append(contentsOf: repeatElement(Float(0.0), count: gapFrames))
+                }
             }
-            segments.append((buf, Int(sr * gapMs / 1000.0)))
+            stitched.append(contentsOf: clip)
             loadedAny = true
         }
-        guard loadedAny else { return false }
+        guard loadedAny, !stitched.isEmpty else { return false }
 
-        var totalFrames = 0
-        for seg in segments {
-            totalFrames += seg.gapBeforeFrames + Int(seg.buffer.frameLength)
-        }
-        guard totalFrames > 0,
-              let stitched = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(totalFrames)),
-              let dst = stitched.floatChannelData?[0] else {
-            return false
-        }
-        stitched.frameLength = AVAudioFrameCount(totalFrames)
-        memset(dst, 0, totalFrames * MemoryLayout<Float>.size)
-
-        var cursor = 0
-        for seg in segments {
-            cursor += seg.gapBeforeFrames
-            let len = Int(seg.buffer.frameLength)
-            if let src = seg.buffer.floatChannelData?[0], len > 0 {
-                memcpy(dst.advanced(by: cursor), src, len * MemoryLayout<Float>.size)
-            }
-            cursor += len
-        }
-
-        return playSingleBuffer(stitched)
+        let wavData = encodeWAVData(samples: stitched, sampleRate: Int(studioSampleRate))
+        return playWAVData(wavData)
     }
 
     @discardableResult
-    private func playSingleBuffer(_ buffer: AVAudioPCMBuffer?) -> Bool {
-        guard let buffer else { return false }
-        if audioEngine == nil || audioPlayer == nil {
-            let engine = AVAudioEngine()
-            let player = AVAudioPlayerNode()
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
-            audioEngine = engine
-            audioPlayer = player
-        }
-        guard let engine = audioEngine, let player = audioPlayer else { return false }
+    private func playWAVData(_ wavData: Data) -> Bool {
         do {
-            if !engine.isRunning {
-                try engine.start()
-            }
-            if player.isPlaying {
-                player.stop()
-            }
+            let player = try AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue)
+            player.delegate = self
+            player.volume = 1.0
+            player.prepareToPlay()
+
+            studioPlayer?.stop()
             studioPlaybackGeneration &+= 1
-            let gen = studioPlaybackGeneration
+            studioPlayer = player
+            studioPlayerID = ObjectIdentifier(player)
             isPlayingStudioClips = true
-            player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.studioPlaybackGeneration == gen else { return }
-                    self.isPlayingStudioClips = false
-                    self.scheduleDebouncedUnduck()
-                }
+
+            if player.play() {
+                return true
+            } else {
+                studioPlayer = nil
+                studioPlayerID = nil
+                isPlayingStudioClips = false
+                return false
             }
-            player.play()
-            return true
         } catch {
-            audioEngine = nil
-            audioPlayer = nil
+            studioPlayer = nil
+            studioPlayerID = nil
             isPlayingStudioClips = false
             return false
         }
     }
 
-    private func loadNormalizedClip(token: String) -> AVAudioPCMBuffer? {
-        if let cached = clipCache[token] { return cached }
+    private func loadNormalizedClipSamples(token: String) -> [Float]? {
+        if let cached = clipSamplesCache[token] { return cached }
         let name = "clip_\(token)"
         let url = Bundle.main.url(forResource: name, withExtension: "mp3", subdirectory: "CoDriverClips")
             ?? Bundle.main.url(forResource: name, withExtension: "mp3")
@@ -396,108 +370,184 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
         }
 
         let srcFormat = file.processingFormat
-        let srcFrames = AVAudioFrameCount(file.length)
-        guard srcFrames > 0,
-              let srcBuffer = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: srcFrames) else {
+        let srcRate = srcFormat.sampleRate
+        guard srcRate > 0 else { return nil }
+
+        // Read bounded chunks in pure Float32 without fragile AVAudioConverter graphs
+        let chunkSize: AVAudioFrameCount = 8192
+        let maxFrames = 240_000 // ~10 s safety cap per single word clip
+        var rawSamples: [Float] = []
+        rawSamples.reserveCapacity(16_384)
+
+        guard let chunkBuffer = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: chunkSize) else {
             return nil
         }
-        do {
-            try file.read(into: srcBuffer)
-        } catch {
-            return nil
-        }
-
-        guard let converter = AVAudioConverter(from: srcFormat, to: playbackFormat) else { return nil }
-        let ratio = playbackFormat.sampleRate / max(1.0, srcFormat.sampleRate)
-        let estFrames = AVAudioFrameCount(ceil(Double(srcBuffer.frameLength) * ratio)) + 1024
-        guard let converted = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: estFrames) else { return nil }
-
-        var supplied = false
-        var convError: NSError?
-        converter.convert(to: converted, error: &convError) { _, outStatus in
-            if supplied {
-                outStatus.pointee = .endOfStream
-                return nil
+        while rawSamples.count < maxFrames {
+            chunkBuffer.frameLength = 0
+            do {
+                try file.read(into: chunkBuffer, frameCount: chunkSize)
+            } catch {
+                break
             }
-            supplied = true
-            outStatus.pointee = .haveData
-            return srcBuffer
+            let framesRead = Int(chunkBuffer.frameLength)
+            if framesRead == 0 { break }
+
+            if let ch0 = chunkBuffer.floatChannelData?[0] {
+                for i in 0..<framesRead {
+                    rawSamples.append(ch0[i])
+                }
+            } else {
+                break
+            }
         }
-        guard convError == nil, converted.frameLength > 0, let trimmed = trimSilenceAndFade(converted) else {
-            return nil
+        guard !rawSamples.isEmpty else { return nil }
+
+        // Pure Swift linear resampling only if sample rate differs from 24 kHz
+        let resampled: [Float]
+        if abs(srcRate - studioSampleRate) > 1.0 {
+            let ratio = srcRate / studioSampleRate
+            let outCount = max(1, Int(Double(rawSamples.count) / ratio))
+            var out = [Float](repeating: 0.0, count: outCount)
+            for i in 0..<outCount {
+                let srcPos = Double(i) * ratio
+                let idx0 = min(rawSamples.count - 1, Int(srcPos))
+                let idx1 = min(rawSamples.count - 1, idx0 + 1)
+                let frac = Float(srcPos - Double(idx0))
+                out[i] = rawSamples[idx0] * (1.0 - frac) + rawSamples[idx1] * frac
+            }
+            resampled = out
+        } else {
+            resampled = rawSamples
         }
-        clipCache[token] = trimmed
+
+        let trimmed = trimSilenceAndFade(resampled)
+        guard !trimmed.isEmpty else { return nil }
+        clipSamplesCache[token] = trimmed
         return trimmed
     }
 
-    /// Strips leading/trailing dead air below threshold and applies a 6 ms cosine fade in/out
-    /// so stitched clips never click or leave awkward TTS gaps.
-    private func trimSilenceAndFade(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        guard let data = buffer.floatChannelData?[0] else { return nil }
-        let n = Int(buffer.frameLength)
-        guard n > 0 else { return nil }
+    /// Strips leading/trailing dead air below threshold and applies a 6 ms cosine fade in/out.
+    private func trimSilenceAndFade(_ samples: [Float]) -> [Float] {
+        let n = samples.count
+        guard n > 0 else { return [] }
 
         let threshold: Float = 0.012
         var start = 0
-        while start < n && abs(data[start]) < threshold { start += 1 }
+        while start < n && abs(samples[start]) < threshold { start += 1 }
         var end = n - 1
-        while end > start && abs(data[end]) < threshold { end -= 1 }
+        while end > start && abs(samples[end]) < threshold { end -= 1 }
 
-        let pad = Int(playbackFormat.sampleRate * 0.010) // 10 ms safety pad
+        let pad = Int(studioSampleRate * 0.010) // 10 ms safety pad
         start = max(0, start - pad)
         end = min(n - 1, end + pad)
-        let length = end - start + 1
-        guard length > 0,
-              let out = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(length)),
-              let dst = out.floatChannelData?[0] else {
-            return nil
-        }
-        out.frameLength = AVAudioFrameCount(length)
-        memcpy(dst, data.advanced(by: start), length * MemoryLayout<Float>.size)
+        var out = Array(samples[start...end])
 
-        let fadeFrames = min(length / 2, Int(playbackFormat.sampleRate * 0.006))
+        let length = out.count
+        let fadeFrames = min(length / 2, Int(studioSampleRate * 0.006))
         if fadeFrames > 1 {
             for i in 0..<fadeFrames {
                 let g = Float(0.5 * (1.0 - cos(.pi * Double(i) / Double(fadeFrames - 1))))
-                dst[i] *= g
-                dst[length - 1 - i] *= g
+                out[i] *= g
+                out[length - 1 - i] *= g
             }
         }
         return out
     }
 
-    private func chimePCMBuffer() -> AVAudioPCMBuffer? {
-        if let existing = chimeBuffer { return existing }
-        let sampleRate = playbackFormat.sampleRate
-        let tone1Frames = Int(sampleRate * 0.055)
-        let gapFrames = Int(sampleRate * 0.015)
-        let tone2Frames = Int(sampleRate * 0.070)
+    private func chimeSamples() -> [Float] {
+        if let existing = chimeSamplesCache { return existing }
+        let sr = studioSampleRate
+        let tone1Frames = Int(sr * 0.055)
+        let gapFrames = Int(sr * 0.015)
+        let tone2Frames = Int(sr * 0.070)
         let totalFrames = tone1Frames + gapFrames + tone2Frames
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(totalFrames)),
-              let channel = buffer.floatChannelData?[0] else {
-            return nil
-        }
-        buffer.frameLength = AVAudioFrameCount(totalFrames)
-
+        var out = [Float](repeating: 0.0, count: totalFrames)
         let peak: Double = 0.22
+
         for i in 0..<totalFrames {
-            let sample: Double
             if i < tone1Frames {
                 let u = Double(i) / Double(max(1, tone1Frames - 1))
                 let env = 0.5 * (1.0 - cos(2.0 * .pi * u))
-                sample = peak * env * sin(2.0 * .pi * 880.0 * Double(i) / sampleRate)
-            } else if i < tone1Frames + gapFrames {
-                sample = 0.0
-            } else {
+                out[i] = Float(peak * env * sin(2.0 * .pi * 880.0 * Double(i) / sr))
+            } else if i >= tone1Frames + gapFrames {
                 let j = i - tone1Frames - gapFrames
                 let u = Double(j) / Double(max(1, tone2Frames - 1))
                 let env = 0.5 * (1.0 - cos(2.0 * .pi * u))
-                sample = peak * env * sin(2.0 * .pi * 1175.0 * Double(j) / sampleRate)
+                out[i] = Float(peak * env * sin(2.0 * .pi * 1175.0 * Double(j) / sr))
             }
-            channel[i] = Float(sample)
         }
-        chimeBuffer = buffer
-        return buffer
+        chimeSamplesCache = out
+        return out
+    }
+
+    /// Encodes mono Float32 samples [-1, 1] into a standard 44-byte RIFF WAV (16-bit PCM little-endian).
+    private func encodeWAVData(samples: [Float], sampleRate: Int) -> Data {
+        let numChannels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let dataSize = UInt32(samples.count * MemoryLayout<Int16>.size)
+        let byteRate = UInt32(sampleRate) * UInt32(numChannels) * UInt32(bitsPerSample / 8)
+        let blockAlign = numChannels * (bitsPerSample / 8)
+
+        var data = Data()
+        data.reserveCapacity(44 + Int(dataSize))
+
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        func appendU16(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+
+        // RIFF header
+        data.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        appendU32(36 + dataSize)
+        data.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+
+        // fmt chunk
+        data.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        appendU32(16)
+        appendU16(1) // PCM
+        appendU16(numChannels)
+        appendU32(UInt32(sampleRate))
+        appendU32(byteRate)
+        appendU16(blockAlign)
+        appendU16(bitsPerSample)
+
+        // data chunk
+        data.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        appendU32(dataSize)
+        for s in samples {
+            let clamped = max(-1.0, min(1.0, s))
+            var pcm = Int16((clamped * 32_767.0).rounded()).littleEndian
+            withUnsafeBytes(of: &pcm) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    // MARK: - AVAudioPlayerDelegate (Swift 6 nonisolated -> MainActor)
+
+    public nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let finishedID = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            guard let self, self.studioPlayerID == finishedID else { return }
+            self.studioPlayer = nil
+            self.studioPlayerID = nil
+            self.isPlayingStudioClips = false
+            self.scheduleDebouncedUnduck()
+        }
+    }
+
+    public nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        let finishedID = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            guard let self, self.studioPlayerID == finishedID else { return }
+            self.studioPlayer = nil
+            self.studioPlayerID = nil
+            self.isPlayingStudioClips = false
+            self.scheduleDebouncedUnduck()
+        }
     }
 
     // MARK: - AVSpeechSynthesizerDelegate (Swift 6 nonisolated -> MainActor)
@@ -522,12 +572,12 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
     }
 
     private func scheduleDebouncedUnduck() {
-        guard !isPlayingStudioClips && !synthesizer.isSpeaking else { return }
+        guard !isPlayingStudioClips && !(studioPlayer?.isPlaying ?? false) && !synthesizer.isSpeaking else { return }
         unduckWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if !self.isPlayingStudioClips && !self.synthesizer.isSpeaking {
+                if !self.isPlayingStudioClips && !(self.studioPlayer?.isPlaying ?? false) && !self.synthesizer.isSpeaking {
                     self.deactivateDuckingNow()
                 }
             }
@@ -566,9 +616,11 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isCategoryConfigured = false
-                self?.audioEngine = nil
-                self?.audioPlayer = nil
-                self?.clipCache.removeAll()
+                self?.studioPlayer?.stop()
+                self?.studioPlayer = nil
+                self?.studioPlayerID = nil
+                self?.clipSamplesCache.removeAll()
+                self?.chimeSamplesCache = nil
                 self?.isPlayingStudioClips = false
                 self?.configureAudioSession()
             }
