@@ -28,11 +28,12 @@ final class RallyCopilotUITests: XCTestCase {
         sleep(2)
         captureScreenshot(named: "01_waze_map_idle", outputDir: screenshotOutputDir)
 
-        // Tap Wet Grip Advisor if shown to confirm 1-tap adaptation works cleanly
+        // Tap Wet Grip Advisor if shown to confirm 1-tap adaptation works cleanly and dismisses the banner
         let adaptGripBtn = app.buttons["applyWeatherGripButton"]
         if adaptGripBtn.waitForExistence(timeout: 2.0) {
             adaptGripBtn.tap()
             sleep(1)
+            XCTAssertFalse(adaptGripBtn.exists, "Wet Grip Advisor banner should dismiss after tapping Adapter")
         }
 
         // 2. Mode 1 Free Ride (Simulated Turini graph -> horizon curves + WRC 3-Corner Strip)
@@ -69,11 +70,16 @@ final class RallyCopilotUITests: XCTestCase {
         stopButton.tap()
         XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0))
 
-        // 5. Settings (verify Intercom Chime toggle)
+        // 5. Settings (scroll down to verify Intercom Chime toggle visually)
         let settingsBtn = app.buttons["settingsButton"]
         if settingsBtn.waitForExistence(timeout: 4.0) {
             settingsBtn.tap()
             sleep(1)
+            let chimeToggle = app.switches["intercomChimeToggle"]
+            if !chimeToggle.exists {
+                app.swipeUp()
+                sleep(1)
+            }
             captureScreenshot(named: "05_settings_intercom_chime", outputDir: screenshotOutputDir)
             let closeSettings = app.buttons["Fermer"]
             if closeSettings.exists { closeSettings.tap() }

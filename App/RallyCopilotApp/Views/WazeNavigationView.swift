@@ -2011,14 +2011,7 @@ struct WazeNavigationView: View {
         let accent = RallyTheme.color(for: note.severity)
         let rawDist = distanceOverride ?? (appState.distanceToUpcomingNote ?? 0.0)
         let dist = Int(max(0.0, rawDist).rounded())
-        let displayPhrase: String = {
-            if let spoken = appState.activeSpokenBanner,
-               appState.isDrivingSessionActive,
-               abs(spoken.featureDistanceS - note.distanceStart) < 15.0 {
-                return cleanTrailingConnector(spoken.text)
-            }
-            return cleanTrailingConnector(note.spokenText)
-        }()
+        let displayPhrase = cleanTrailingConnector(note.spokenText)
 
         return VStack(spacing: 6) {
             HStack(alignment: .center, spacing: 10) {
@@ -2181,7 +2174,6 @@ struct WazeNavigationView: View {
             .padding(.vertical, 5)
             .background(cardBgColor, in: Capsule())
             .overlay(Capsule().stroke(Color.cyan.opacity(0.65), lineWidth: 1.2))
-            .accessibilityIdentifier("weatherGripAdvisorBanner")
         }
     }
 
