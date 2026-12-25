@@ -107,13 +107,13 @@ public enum HeartRateZone: Int, Codable, Sendable, CaseIterable {
 // MARK: - Non-Isolated CoreBluetooth Pump (Swift 6 Safe)
 
 private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @unchecked Sendable {
-    static let hrServiceUUID = CBUUID(string: "180D")
-    static let hrMeasurementUUID = CBUUID(string: "2A37")
-    static let batteryServiceUUID = CBUUID(string: "180F")
-    static let batteryLevelUUID = CBUUID(string: "2A19")
-    static let locationNavServiceUUID = CBUUID(string: "1819")
-    static let raceBoxServiceUUID = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
-    static let raceBoxTxUUID = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
+    private static var hrServiceUUID: CBUUID { CBUUID(string: "180D") }
+    private static var hrMeasurementUUID: CBUUID { CBUUID(string: "2A37") }
+    private static var batteryServiceUUID: CBUUID { CBUUID(string: "180F") }
+    private static var batteryLevelUUID: CBUUID { CBUUID(string: "2A19") }
+    private static var locationNavServiceUUID: CBUUID { CBUUID(string: "1819") }
+    private static var raceBoxServiceUUID: CBUUID { CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E") }
+    private static var raceBoxTxUUID: CBUUID { CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E") }
 
     private let queue = DispatchQueue(label: "com.rallycopilot.ble", qos: .userInitiated)
     private var central: CBCentralManager?
