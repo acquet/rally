@@ -83,6 +83,44 @@ struct HUDCustomizerSheet: View {
                     Toggle("Mode OLED noir pur", isOn: $appState.hudConfig.isPureOLEDMode)
                         .tint(appState.hudConfig.accentTheme.color)
 
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            appState.showWindshieldHUD = true
+                        }
+                    } label: {
+                        Label("Ouvrir HUD Pare-brise (Miroir OLED)", systemImage: "rectangle.inset.filled.on.rectangle")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(appState.hudConfig.windshieldPalette.color)
+                    }
+                    .accessibilityIdentifier("openWindshieldFromSettingsButton")
+
+                    Picker("Mode miroir pare-brise", selection: $appState.hudConfig.windshieldMirrorMode) {
+                        ForEach(WindshieldMirrorMode.allCases) { m in
+                            Text(m.label).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack(spacing: 12) {
+                        Text("Couleur HUD Nuit")
+                        Spacer()
+                        ForEach(WindshieldHUDPalette.allCases) { p in
+                            Button {
+                                appState.hudConfig.windshieldPalette = p
+                            } label: {
+                                ZStack {
+                                    Circle().fill(p.color).frame(width: 24, height: 24)
+                                    if appState.hudConfig.windshieldPalette == p {
+                                        Circle().stroke(.white, lineWidth: 2.2).frame(width: 30, height: 30)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(p.label)
+                        }
+                    }
+
                     Picker("Taille du compteur", selection: $appState.hudConfig.speedometerSize) {
                         ForEach(SpeedometerSize.allCases) { sz in
                             Text(sz.label).tag(sz)

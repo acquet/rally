@@ -47,6 +47,7 @@ public final class RallyAppState {
     public var showHUDCustomizerSheet: Bool = false
     public var showMapTemplateSheet: Bool = false
     public var showSensorsSheet: Bool = false
+    public var showWindshieldHUD: Bool = false
 
     // MARK: - Core Services (Reusing RallyKit Algorithms)
     public let audioOutput = IOSAudioOutput()

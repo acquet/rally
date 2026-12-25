@@ -81,40 +81,53 @@ struct WazeNavigationView: View {
                 mapPickerCrosshair
             }
 
-            // Phase-specific floating overlays
-            VStack(spacing: 8) {
-                switch appState.navigationPhase {
-                case .idle:
-                    idleTopStrip
-                    errorAndPermissionBanners
-                    Spacer(minLength: 4)
-                    idleBottomSection
-                case .pickingOnMap:
-                    pickerTopStrip
-                    Spacer(minLength: 4)
-                    pickerBottomCard
-                case .previewingRoute:
-                    previewTopStrip
-                    errorAndPermissionBanners
-                    Spacer(minLength: 4)
-                    previewBottomCard
-                case .navigating:
-                    navigatingTopGuidanceStack
-                    errorAndPermissionBanners
-                    Spacer(minLength: 4)
-                    navigatingFloatingControls
-                    navigatingBottomTripBar
-                case .freeRide:
-                    freeRideTopGuidanceStack
-                    errorAndPermissionBanners
-                    Spacer(minLength: 4)
-                    navigatingFloatingControls
-                    freeRideBottomBar
+            // Phase-specific floating overlays (adapts cleanly to Landscape Cockpit in driving / Free Ride)
+            GeometryReader { geo in
+                let isLandscape = geo.size.width > geo.size.height
+
+                Group {
+                    if isLandscape && (appState.navigationPhase == .navigating || appState.navigationPhase == .freeRide) {
+                        landscapeCockpitOverlay(
+                            width: geo.size.width,
+                            isFreeRide: appState.navigationPhase == .freeRide
+                        )
+                    } else {
+                        VStack(spacing: 8) {
+                            switch appState.navigationPhase {
+                            case .idle:
+                                idleTopStrip
+                                errorAndPermissionBanners
+                                Spacer(minLength: 4)
+                                idleBottomSection
+                            case .pickingOnMap:
+                                pickerTopStrip
+                                Spacer(minLength: 4)
+                                pickerBottomCard
+                            case .previewingRoute:
+                                previewTopStrip
+                                errorAndPermissionBanners
+                                Spacer(minLength: 4)
+                                previewBottomCard
+                            case .navigating:
+                                navigatingTopGuidanceStack
+                                errorAndPermissionBanners
+                                Spacer(minLength: 4)
+                                navigatingFloatingControls
+                                navigatingBottomTripBar
+                            case .freeRide:
+                                freeRideTopGuidanceStack
+                                errorAndPermissionBanners
+                                Spacer(minLength: 4)
+                                navigatingFloatingControls
+                                freeRideBottomBar
+                            }
+                        }
+                    }
                 }
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 6)
-            .padding(.bottom, 10)
         }
         .onAppear {
             if !hasPerformedInitialCenter, activeCarCoordinate != nil {
@@ -688,6 +701,7 @@ struct WazeNavigationView: View {
                     if !isFollowingUser {
                         recenterCapsuleButton
                     }
+                    windshieldHUDCircleButton(identifier: "idleWindshieldHUDButton")
                     quickReportCircleButton
                 }
             }
@@ -1377,6 +1391,7 @@ struct WazeNavigationView: View {
                 if shouldShowRecenterButton {
                     recenterCapsuleButton
                 }
+                windshieldHUDCircleButton(identifier: "windshieldHUDButton")
                 quickReportCircleButton
                 Button {
                     is3DMode.toggle()
@@ -1885,6 +1900,172 @@ struct WazeNavigationView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(color, in: Capsule())
+    }
+
+    private func windshieldHUDCircleButton(identifier: String) -> some View {
+        Button {
+            appState.showWindshieldHUD = true
+        } label: {
+            Text("HUD")
+                .font(.system(size: 11, weight: .black))
+                .foregroundStyle(appState.hudConfig.windshieldPalette.color)
+                .frame(width: 44, height: 44)
+                .background(cardBgColor, in: Circle())
+                .overlay(Circle().stroke(appState.hudConfig.windshieldPalette.color.opacity(0.65), lineWidth: 1.4))
+                .shadow(color: .black.opacity(0.55), radius: 5)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+        .accessibilityLabel("HUD Pare-brise miroir nuit")
+    }
+
+    // MARK: - Dedicated Landscape Cockpit Layout (Horizontal Dashboard Mount)
+
+    private func landscapeCockpitOverlay(width: CGFloat, isFreeRide: Bool) -> some View {
+        let leftWidth = min(340.0, max(250.0, width * 0.42))
+        return HStack(alignment: .top, spacing: 10) {
+            // Left Panel: Rally Call, Weather, Chrono, 3-Corner Horizon & Alerts
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    if appState.isSimulatedDrive {
+                        Button {
+                            appState.toggleSimulationSpeed()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Circle().fill(.yellow).frame(width: 6, height: 6)
+                                Text("SIM \(Int(appState.simulationSpeedMultiplier))x")
+                                    .font(.caption2.bold().monospacedDigit())
+                                    .foregroundStyle(.yellow)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(cardBgColor, in: Capsule())
+                            .overlay(Capsule().stroke(.yellow.opacity(0.5), lineWidth: 1))
+                        }
+                    } else {
+                        gpsStatusBadge
+                    }
+                    if let w = appState.liveWeather, appState.hudConfig.showWeatherPill {
+                        Text("\(Int(w.temperatureC.rounded()))°C • \(w.humidityPercent)%")
+                            .font(.caption2.bold().monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(cardBgColor, in: Capsule())
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                if appState.hudConfig.showChronoStrip {
+                    chronoLiveStripIfNeeded
+                }
+
+                if let note = appState.upcomingPaceNote {
+                    topPaceNoteCard(note, distanceOverride: nil)
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: "waveform.path.ecg").foregroundStyle(accentColor)
+                        Text(isFreeRide ? "Mode libre — écoute de la route" : "Route droite — écoute du copilote")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(cardBgColor, in: RoundedRectangle(cornerRadius: 14))
+                }
+
+                if appState.hudConfig.showCornerSequenceStrip && !appState.upcomingPaceNotesSequence.isEmpty {
+                    wrcCornerSequenceStrip(notes: appState.upcomingPaceNotesSequence, referenceS: appState.currentDistanceS)
+                }
+
+                if appState.hudConfig.showRadarAlerts, let radar = appState.upcomingSpeedCamera {
+                    upcomingRadarBanner(camera: radar.camera, distanceMeters: radar.distanceMeters)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .frame(width: leftWidth)
+
+            // Right Area: Clear 3D Road View + Top Utility Bar + Bottom Cockpit Instrument Strip
+            VStack(alignment: .trailing, spacing: 8) {
+                HStack(spacing: 6) {
+                    Spacer()
+                    windshieldHUDCircleButton(identifier: "windshieldHUDButton")
+                    mapTemplateCircleButton(identifier: "navMapTemplateButton")
+                    trafficToggleCircleButton(identifier: "navTrafficToggleButton")
+                    muteCircleButton(identifier: "navAudioToggleButton")
+                    settingsCircleButton
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(alignment: .bottom, spacing: 8) {
+                    Spacer(minLength: 0)
+                    speedClusterView
+                    VStack(alignment: .trailing, spacing: 6) {
+                        HStack(spacing: 6) {
+                            if shouldShowRecenterButton {
+                                recenterCapsuleButton
+                            }
+                            quickReportCircleButton
+                            Button {
+                                is3DMode.toggle()
+                                if is3DMode {
+                                    recenterNonce &+= 1
+                                    isFollowingUser = true
+                                    lockCameraToVehicle(forceImmediate: true)
+                                } else {
+                                    update2DOverviewCamera()
+                                }
+                            } label: {
+                                Text(is3DMode ? "2D" : "3D")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.white)
+                                    .frame(width: 40, height: 40)
+                                    .background(cardBgColor, in: Circle())
+                                    .overlay(Circle().stroke(accentColor.opacity(0.55), lineWidth: 1.4))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        HStack(spacing: 10) {
+                            if !isFreeRide {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(formatDuration(appState.remainingDurationSeconds))
+                                        .font(.subheadline.weight(.black).monospacedDigit())
+                                        .foregroundStyle(.green)
+                                    Text(formatDistance(appState.remainingDistanceMeters))
+                                        .font(.caption2.bold().monospacedDigit())
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            Button {
+                                if isFreeRide {
+                                    appState.stopFreeRide()
+                                } else {
+                                    appState.stopNavigation()
+                                }
+                            } label: {
+                                Label("Arrêter", systemImage: "stop.fill")
+                                    .font(.caption.bold())
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                            .accessibilityIdentifier(isFreeRide ? "stopFreeRideButton" : "stopNavButton")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(cardBgColor, in: RoundedRectangle(cornerRadius: 16))
+                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.18), lineWidth: cardStrokeWidth))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
     }
 
     private func mapTemplateCircleButton(identifier: String) -> some View {

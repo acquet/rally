@@ -64,6 +64,24 @@ final class RallyCopilotUITests: XCTestCase {
         XCTAssertTrue(app.buttons["heartRateHUDWidget"].waitForExistence(timeout: 5.0), "Live BPM HUD widget must appear while driving")
         captureScreenshot(named: "04_nav_3d_driving_weather_hud", outputDir: screenshotOutputDir)
 
+        // 4a. Test Windshield Mirror HUD (pure black OLED) & Landscape Cockpit
+        let hudBtn = app.buttons["windshieldHUDButton"]
+        if hudBtn.waitForExistence(timeout: 3.0) {
+            hudBtn.tap()
+            let closeHUD = app.buttons["closeWindshieldHUDButton"]
+            XCTAssertTrue(closeHUD.waitForExistence(timeout: 4.0), "Windshield Mirror HUD close button must exist")
+            sleep(1)
+            captureScreenshot(named: "04b_windshield_hud_mirror", outputDir: screenshotOutputDir)
+            closeHUD.tap()
+            sleep(1)
+        }
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        sleep(2)
+        captureScreenshot(named: "04c_landscape_cockpit", outputDir: screenshotOutputDir)
+        XCUIDevice.shared.orientation = .portrait
+        sleep(1)
+
         // Stop Navigation back to idle (auto-saves recorded session!)
         let stopButton = app.buttons["stopNavButton"]
         XCTAssertTrue(stopButton.waitForExistence(timeout: 4.0))

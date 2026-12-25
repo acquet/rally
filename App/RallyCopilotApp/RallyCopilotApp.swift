@@ -91,5 +91,9 @@ struct MainTabView: View {
             RallyStageDetailSheet(appState: appState, stage: stage)
                 .preferredColorScheme(.dark)
         }
+        .fullScreenCover(isPresented: $appState.showWindshieldHUD) {
+            WindshieldHUDView(appState: appState)
+                .preferredColorScheme(.dark)
+        }
     }
 }

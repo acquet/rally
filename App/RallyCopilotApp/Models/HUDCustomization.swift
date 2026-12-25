@@ -198,6 +198,59 @@ public enum HUDCardOpacity: String, Codable, CaseIterable, Identifiable, Sendabl
     }
 }
 
+// MARK: - Windshield Mirror HUD Mode & Night Palette
+
+public enum WindshieldMirrorMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case verticalMirror
+    case horizontalMirror
+    case normal
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .verticalMirror: return "Miroir V"
+        case .horizontalMirror: return "Miroir H"
+        case .normal: return "Normal"
+        }
+    }
+
+    public var descriptionFR: String {
+        switch self {
+        case .verticalMirror: return "Posé à plat sous le pare-brise"
+        case .horizontalMirror: return "Inversion horizontale (gauche ↔ droite)"
+        case .normal: return "HUD Nuit OLED sans miroir"
+        }
+    }
+}
+
+public enum WindshieldHUDPalette: String, Codable, CaseIterable, Identifiable, Sendable {
+    case nightAmber
+    case phosphorGreen
+    case rallyCyan
+    case pureWhite
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .nightAmber: return "Ambre"
+        case .phosphorGreen: return "Vert"
+        case .rallyCyan: return "Cyan"
+        case .pureWhite: return "Blanc"
+        }
+    }
+
+    public var color: Color {
+        switch self {
+        case .nightAmber: return Color(red: 1.0, green: 0.72, blue: 0.12)
+        case .phosphorGreen: return Color(red: 0.25, green: 1.0, blue: 0.45)
+        case .rallyCyan: return Color(red: 0.20, green: 0.90, blue: 1.0)
+        case .pureWhite: return .white
+        }
+    }
+}
+
 // MARK: - Complete HUD Customization Config
 
 public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
@@ -229,6 +282,8 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
     public var showCornerSequenceStrip: Bool
     public var showOBDWidget: Bool
     public var showNearbyRallyStagesOnMap: Bool
+    public var windshieldMirrorMode: WindshieldMirrorMode
+    public var windshieldPalette: WindshieldHUDPalette
 
     public init(
         mapTemplate: MapTemplateStyle = .standard3D,
@@ -254,7 +309,9 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
         showHeartRateZoneBar: Bool = true,
         showCornerSequenceStrip: Bool = true,
         showOBDWidget: Bool = true,
-        showNearbyRallyStagesOnMap: Bool = true
+        showNearbyRallyStagesOnMap: Bool = true,
+        windshieldMirrorMode: WindshieldMirrorMode = .verticalMirror,
+        windshieldPalette: WindshieldHUDPalette = .nightAmber
     ) {
         self.mapTemplate = mapTemplate
         self.accentTheme = accentTheme
@@ -280,6 +337,8 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
         self.showCornerSequenceStrip = showCornerSequenceStrip
         self.showOBDWidget = showOBDWidget
         self.showNearbyRallyStagesOnMap = showNearbyRallyStagesOnMap
+        self.windshieldMirrorMode = windshieldMirrorMode
+        self.windshieldPalette = windshieldPalette
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -289,6 +348,7 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
         case showCompassPill, showProgressBar, showChronoStrip, showCornerSeverityColors, showTraffic
         case showHeartRateWidget, showHeartRateZoneBar, showCornerSequenceStrip
         case showOBDWidget, showNearbyRallyStagesOnMap
+        case windshieldMirrorMode, windshieldPalette
     }
 
     public init(from decoder: Decoder) throws {
@@ -317,6 +377,8 @@ public struct HUDCustomizationConfig: Codable, Equatable, Sendable {
         showCornerSequenceStrip = try c.decodeIfPresent(Bool.self, forKey: .showCornerSequenceStrip) ?? true
         showOBDWidget = try c.decodeIfPresent(Bool.self, forKey: .showOBDWidget) ?? true
         showNearbyRallyStagesOnMap = try c.decodeIfPresent(Bool.self, forKey: .showNearbyRallyStagesOnMap) ?? true
+        windshieldMirrorMode = try c.decodeIfPresent(WindshieldMirrorMode.self, forKey: .windshieldMirrorMode) ?? .verticalMirror
+        windshieldPalette = try c.decodeIfPresent(WindshieldHUDPalette.self, forKey: .windshieldPalette) ?? .nightAmber
     }
 
     // Presets
