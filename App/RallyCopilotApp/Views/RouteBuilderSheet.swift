@@ -406,7 +406,7 @@ struct RouteBuilderSheet: View {
                         .foregroundStyle(color)
                     Text(stop?.label ?? "Rechercher ou placer sur la carte")
                         .font(.subheadline)
-                        .foregroundStyle(stop == nil ? .secondary : .white)
+                        .foregroundStyle(stop == nil ? Color.secondary : Color.white)
                         .lineLimit(1)
                 }
             }
