@@ -559,6 +559,28 @@ struct WazeNavigationView: View {
                 settingsCircleButton
             }
             weatherAndCompassSubRow
+            if appState.isRecordingFreeSession {
+                HStack(spacing: 8) {
+                    Circle().fill(.red).frame(width: 8, height: 8)
+                    Text("REC Session • \(Int(appState.activeSessionElapsedSeconds))s")
+                        .font(.caption.bold().monospacedDigit())
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Button("Arrêter") {
+                        appState.stopFreeSession()
+                        appState.selectedTab = .sessions
+                    }
+                    .font(.caption2.bold())
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.red, in: Capsule())
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(cardBgColor, in: Capsule())
+                .overlay(Capsule().stroke(.red, lineWidth: 1.4))
+            }
             if appState.isRecordingNewSegment {
                 recordingSegmentPill
             } else if appState.hudConfig.showChronoStrip {
@@ -1180,35 +1202,76 @@ struct WazeNavigationView: View {
         let kmh = appState.currentSpeedKmh
         let overLimit = appState.isOverSpeedLimit
         let sz = appState.hudConfig.speedometerSize
-        return HStack(alignment: .bottom, spacing: 8) {
-            VStack(spacing: -2) {
-                Text("\(kmh)")
-                    .font(.system(size: sz.fontSize, weight: .black, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(overLimit ? .red : .white)
-                Text("km/h")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(overLimit ? .red.opacity(0.9) : .secondary)
+        return VStack(alignment: .leading, spacing: 6) {
+            if appState.hudConfig.showHeartRateWidget, let bpm = appState.currentBPM {
+                heartRateHUDWidget(bpm: bpm)
             }
-            .frame(width: sz.diameter, height: sz.diameter)
-            .background(cardBgColor, in: Circle())
-            .overlay(
-                Circle().stroke(
-                    overLimit ? Color.red : (appState.isNavigating ? accentColor : Color.white.opacity(0.28)),
-                    lineWidth: overLimit ? 3 : 2
+            HStack(alignment: .bottom, spacing: 8) {
+                VStack(spacing: -2) {
+                    Text("\(kmh)")
+                        .font(.system(size: sz.fontSize, weight: .black, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(overLimit ? .red : .white)
+                    Text("km/h")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(overLimit ? .red.opacity(0.9) : .secondary)
+                }
+                .frame(width: sz.diameter, height: sz.diameter)
+                .background(cardBgColor, in: Circle())
+                .overlay(
+                    Circle().stroke(
+                        overLimit ? Color.red : (appState.isNavigating ? accentColor : Color.white.opacity(0.28)),
+                        lineWidth: overLimit ? 3 : 2
+                    )
                 )
-            )
-            .shadow(color: overLimit ? .red.opacity(0.65) : .black.opacity(0.55), radius: overLimit ? 10 : 6)
+                .shadow(color: overLimit ? .red.opacity(0.65) : .black.opacity(0.55), radius: overLimit ? 10 : 6)
 
-            if appState.hudConfig.showSpeedLimitSign, let limit = appState.currentSpeedLimitKmh {
-                speedLimitSign(limit: limit, size: 46)
-                    .shadow(color: .black.opacity(0.55), radius: 6)
-            }
+                if appState.hudConfig.showSpeedLimitSign, let limit = appState.currentSpeedLimitKmh {
+                    speedLimitSign(limit: limit, size: 46)
+                        .shadow(color: .black.opacity(0.55), radius: 6)
+                }
 
-            if appState.hudConfig.showGForceWidget {
-                gForceWidget
+                if appState.hudConfig.showGForceWidget {
+                    gForceWidget
+                }
             }
         }
+    }
+
+    private func heartRateHUDWidget(bpm: Int) -> some View {
+        let zone = appState.currentHeartRateZone
+        let zoneColor = zone?.color ?? .red
+        return Button {
+            appState.showSensorsSheet = true
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(zoneColor)
+                Text("\(bpm)")
+                    .font(.system(size: 14, weight: .black, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                Text("BPM")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                if appState.hudConfig.showHeartRateZoneBar, let zone {
+                    Text(zone.shortCode)
+                        .font(.system(size: 9, weight: .black))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(zoneColor, in: Capsule())
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(cardBgColor, in: Capsule())
+            .overlay(Capsule().stroke(zoneColor.opacity(0.65), lineWidth: 1.3))
+            .shadow(color: .black.opacity(0.5), radius: 4)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("heartRateHUDWidget")
     }
 
     private var gForceWidget: some View {

@@ -283,4 +283,72 @@ final class SensorFusionTests: XCTestCase {
         XCTAssertEqual(comp?.north ?? 0.0, 7.5, accuracy: 0.5)
         XCTAssertEqual(comp?.east ?? 99.0, 0.0, accuracy: 0.5)
     }
+
+    func testParseHeartRateMeasurement8BitAnd16BitWithRRIntervals() {
+        // 8-bit BPM = 142, sensor contact supported & detected (0x06), RR present (0x10)
+        // Two RR intervals: 420 -> 410.16 ms, 430 -> 419.92 ms (diff ~9.77 ms)
+        let rr1 = UInt16(420)
+        let rr2 = UInt16(430)
+        let pkt8 = Data([
+            0x16, 142,
+            UInt8(rr1 & 0xFF), UInt8(rr1 >> 8),
+            UInt8(rr2 & 0xFF), UInt8(rr2 >> 8),
+        ])
+        let parsed8 = ExternalSensorParsers.parseHeartRateMeasurement(pkt8)
+        XCTAssertEqual(parsed8?.bpm, 142)
+        XCTAssertEqual(parsed8?.sensorContactDetected, true)
+        XCTAssertEqual(parsed8?.rrIntervalsMs.count, 2)
+        XCTAssertEqual(parsed8?.hrvRMSSDms ?? 0.0, 9.765, accuracy: 0.1)
+
+        // 16-bit BPM = 168 (flags = 0x01)
+        let pkt16 = Data([0x01, 168, 0])
+        let parsed16 = ExternalSensorParsers.parseHeartRateMeasurement(pkt16)
+        XCTAssertEqual(parsed16?.bpm, 168)
+    }
+
+    func testParseRaceBoxLivePacketExtractsGPSFixAndGForce() {
+        var bytes = [UInt8](repeating: 0, count: 88)
+        bytes[0] = 0xB5
+        bytes[1] = 0x62
+        bytes[2] = 0xFF
+        bytes[3] = 0x01
+        bytes[4] = 80
+        bytes[5] = 0
+
+        let p = 6
+        bytes[p + 20] = 3 // 3D fix
+
+        func writeInt32LE(_ val: Int32, at idx: Int) {
+            let u = UInt32(bitPattern: val)
+            bytes[idx] = UInt8(u & 0xFF)
+            bytes[idx + 1] = UInt8((u >> 8) & 0xFF)
+            bytes[idx + 2] = UInt8((u >> 16) & 0xFF)
+            bytes[idx + 3] = UInt8((u >> 24) & 0xFF)
+        }
+        func writeInt16LE(_ val: Int16, at idx: Int) {
+            let u = UInt16(bitPattern: val)
+            bytes[idx] = UInt8(u & 0xFF)
+            bytes[idx + 1] = UInt8((u >> 8) & 0xFF)
+        }
+
+        writeInt32LE(Int32(7.3917 * 1e7), at: p + 24)   // lon
+        writeInt32LE(Int32(43.9775 * 1e7), at: p + 28)  // lat
+        writeInt32LE(1_605_000, at: p + 32)             // alt = 1605 m
+        writeInt32LE(1_200, at: p + 40)                 // hAcc = 1.2 m
+        writeInt32LE(25_000, at: p + 48)                // speed = 25 m/s
+        writeInt32LE(Int32(180.0 * 1e5), at: p + 52)    // heading = 180°
+        writeInt16LE(-450, at: p + 68)                  // gX = -0.45 G (braking)
+        writeInt16LE(820, at: p + 70)                   // gY = +0.82 G (lateral)
+        writeInt16LE(1000, at: p + 72)                  // gZ = +1.00 G
+
+        let parsed = ExternalSensorParsers.parseRaceBoxLivePacket(Data(bytes))
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed?.fix.coordinate.latitude ?? 0.0, 43.9775, accuracy: 1e-5)
+        XCTAssertEqual(parsed?.fix.coordinate.longitude ?? 0.0, 7.3917, accuracy: 1e-5)
+        XCTAssertEqual(parsed?.fix.speedMPS ?? 0.0, 25.0, accuracy: 0.05)
+        XCTAssertEqual(parsed?.fix.courseDegrees ?? 0.0, 180.0, accuracy: 0.1)
+        XCTAssertEqual(parsed?.fix.source, .externalBLE_UBX)
+        XCTAssertEqual(parsed?.gForce.x ?? 0.0, -0.45, accuracy: 0.01)
+        XCTAssertEqual(parsed?.gForce.y ?? 0.0, 0.82, accuracy: 0.01)
+    }
 }

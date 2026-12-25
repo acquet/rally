@@ -35,6 +35,12 @@ struct MainTabView: View {
                 .tabItem {
                     Label("Chrono", systemImage: "stopwatch.fill")
                 }
+
+            SessionsHistoryView(appState: appState)
+                .tag(AppTab.sessions)
+                .tabItem {
+                    Label("Sessions", systemImage: "chart.xyaxis.line")
+                }
         }
         .tint(appState.hudConfig.accentTheme.color)
         .onChange(of: scenePhase) { _, newPhase in
@@ -69,6 +75,10 @@ struct MainTabView: View {
         }
         .sheet(isPresented: $appState.showMapTemplateSheet) {
             MapTemplateSheet(appState: appState)
+                .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $appState.showSensorsSheet) {
+            SensorsConnectionSheet(appState: appState)
                 .preferredColorScheme(.dark)
         }
     }

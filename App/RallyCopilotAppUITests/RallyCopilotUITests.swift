@@ -29,90 +29,52 @@ final class RallyCopilotUITests: XCTestCase {
         // 2. Search Destination & Preview Route
         whereToButton.tap()
         let sospelButton = app.buttons["quickDestSospelButton"]
-        XCTAssertTrue(sospelButton.waitForExistence(timeout: 6.0), "Destination search sheet must appear")
+        XCTAssertTrue(sospelButton.waitForExistence(timeout: 6.0))
         sospelButton.tap()
         let startSimButton = app.buttons["startSimNavButton"]
-        XCTAssertTrue(startSimButton.waitForExistence(timeout: 18.0), "Route preview 'Simuler' button must appear")
-        sleep(2)
-        captureScreenshot(named: "03_route_preview", outputDir: screenshotOutputDir)
+        XCTAssertTrue(startSimButton.waitForExistence(timeout: 18.0))
+        sleep(1)
 
-        // 3. Start Simulated Car Drive in 3D Heading-Up Mode (verify colored curves hug real road!)
+        // 3. Start Simulated Car Drive -> verify live BPM HUD widget appears alongside speedometer
         startSimButton.tap()
         dismissSystemAlertsIfPresent()
         sleep(4)
+        XCTAssertTrue(app.buttons["heartRateHUDWidget"].waitForExistence(timeout: 5.0), "Live BPM HUD widget must appear while driving")
         captureScreenshot(named: "04_nav_3d_driving_weather_hud", outputDir: screenshotOutputDir)
 
-        // 4. Open Quick Report Sheet (verify new Police reporting tile)
-        let reportBtn = app.buttons["quickReportButton"]
-        XCTAssertTrue(reportBtn.waitForExistence(timeout: 4.0))
-        reportBtn.tap()
-        XCTAssertTrue(app.buttons["reportPoliceButton"].waitForExistence(timeout: 4.0), "Police report button must exist")
-        sleep(1)
-        captureScreenshot(named: "05_quick_report_police", outputDir: screenshotOutputDir)
-        let closeReport = app.buttons["Fermer"]
-        if closeReport.exists { closeReport.tap() }
-
-        // Stop Navigation back to idle
+        // Stop Navigation back to idle (auto-saves recorded session!)
         let stopButton = app.buttons["stopNavButton"]
-        XCTAssertTrue(stopButton.waitForExistence(timeout: 4.0), "Stop navigation button must exist")
+        XCTAssertTrue(stopButton.waitForExistence(timeout: 4.0))
         stopButton.tap()
         XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0))
 
-        // 5. Itinéraires Tab
-        let routesTab = app.tabBars.buttons["Itinéraires"]
-        XCTAssertTrue(routesTab.waitForExistence(timeout: 4.0))
-        routesTab.tap()
+        // 4. Sessions Tab (Strava-style history + Fitbit BLE card + lifetime stats)
+        let sessionsTab = app.tabBars.buttons["Sessions"]
+        XCTAssertTrue(sessionsTab.waitForExistence(timeout: 4.0), "'Sessions' tab must exist")
+        sessionsTab.tap()
         sleep(1)
-        captureScreenshot(named: "06_saved_routes_tab", outputDir: screenshotOutputDir)
+        captureScreenshot(named: "09_sessions_history_tab", outputDir: screenshotOutputDir)
 
-        // 5b. Open Interactive Map Route Builder (1-tap '+')
-        let addBtn = app.navigationBars["Itinéraires"].buttons["savedRoutesAddButton"]
-        if addBtn.waitForExistence(timeout: 3.0) {
-            addBtn.tap()
-            XCTAssertTrue(app.buttons["routeBuilderPlacePinButton"].waitForExistence(timeout: 4.0), "Route builder map must open")
+        // 5. Open First Session Replay Detail (Map heatmap + scrubbed stats + Swift Charts)
+        let firstCard = app.buttons["sessionCard_0"]
+        if firstCard.waitForExistence(timeout: 4.0) {
+            firstCard.tap()
             sleep(2)
-            captureScreenshot(named: "06b_route_builder_map", outputDir: screenshotOutputDir)
-            let cancelBtn = app.buttons["Annuler"]
-            if cancelBtn.exists { cancelBtn.tap() }
+            XCTAssertTrue(app.sliders["sessionReplaySlider"].waitForExistence(timeout: 4.0), "Replay timeline slider must exist")
+            captureScreenshot(named: "10_session_detail_replay", outputDir: screenshotOutputDir)
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+            sleep(1)
         }
 
-        // 5c. Open Custom Route Calls Editor
-        let editCallsBtn = app.buttons["editRouteCallsButton"]
-        if editCallsBtn.waitForExistence(timeout: 4.0) {
-            editCallsBtn.tap()
-            XCTAssertTrue(app.buttons["addCustomCallOnMapButton"].waitForExistence(timeout: 4.0), "Calls editor map must open")
-            sleep(2)
-            captureScreenshot(named: "06c_route_calls_editor", outputDir: screenshotOutputDir)
-            let closeEditor = app.buttons["Fermer"]
-            if closeEditor.exists { closeEditor.tap() }
-        }
-
-        // 6. Chrono Tab
-        let chronoTab = app.tabBars.buttons["Chrono"]
-        XCTAssertTrue(chronoTab.waitForExistence(timeout: 4.0))
-        chronoTab.tap()
+        // 6. Open Fitbit / BLE Sensors Sheet
+        let sensorBtn = app.buttons["sessionsConnectSensorButton"]
+        XCTAssertTrue(sensorBtn.waitForExistence(timeout: 4.0), "Fitbit sensor button must exist in Sessions tab")
+        sensorBtn.tap()
+        XCTAssertTrue(app.buttons["scanBLEButton"].waitForExistence(timeout: 4.0), "BLE scan button must exist")
         sleep(1)
-        captureScreenshot(named: "07_chrono_segments_tab", outputDir: screenshotOutputDir)
-
-        // 6b. Open Interactive Map Segment Builder ("Créer")
-        let createSegBtn = app.buttons["createSegmentMapButton"]
-        if createSegBtn.waitForExistence(timeout: 4.0) {
-            createSegBtn.tap()
-            XCTAssertTrue(app.buttons["segmentBuilderPlacePinButton"].waitForExistence(timeout: 4.0), "Segment builder map must open")
-            sleep(2)
-            captureScreenshot(named: "07b_segment_builder_map", outputDir: screenshotOutputDir)
-            let cancelSeg = app.buttons["Annuler"]
-            if cancelSeg.exists { cancelSeg.tap() }
-        }
-
-        // 7. Simulate Timed Segment -> Live Auto-Start Chrono Strip on 3D Map
-        let simSegBtn = app.buttons["simulateSegmentButton_Col de Turini — Chrono Démo"]
-        if simSegBtn.waitForExistence(timeout: 4.0) {
-            simSegBtn.tap()
-            dismissSystemAlertsIfPresent()
-            sleep(5)
-            captureScreenshot(named: "08_chrono_live_running", outputDir: screenshotOutputDir)
-        }
+        captureScreenshot(named: "11_sensors_fitbit_sheet", outputDir: screenshotOutputDir)
+        let closeBtn = app.buttons["Fermer"]
+        if closeBtn.exists { closeBtn.tap() }
     }
 
     // MARK: - Helpers

@@ -14,6 +14,7 @@ public enum AppTab: Hashable, Sendable {
     case navigation
     case routes
     case chrono
+    case sessions
 }
 
 public enum NavigationPhase: Equatable, Sendable {
@@ -35,13 +36,16 @@ public final class RallyAppState {
     public var showRoadbookSheet: Bool = false
     public var showHUDCustomizerSheet: Bool = false
     public var showMapTemplateSheet: Bool = false
+    public var showSensorsSheet: Bool = false
 
     // MARK: - Core Services (Reusing RallyKit Algorithms)
     public let audioOutput = IOSAudioOutput()
     public let sensorManager = IOSLocationAndMotionManager()
+    public let wearableManager = WearableAndExternalSensorManager()
     public let routePlanner = RoutePlannerService()
     public let placeSearch = PlaceSearchService()
     private let sessionStore = NavigationSessionStore()
+    private let sessionsStore = SessionsStore()
     private let roadContextService = RoadContextService()
     private let userAlertsStore = UserAlertsStore()
     private let savedRoutesStore = SavedRoutesStore()
@@ -100,6 +104,39 @@ public final class RallyAppState {
     public var liveWeather: LiveWeatherBadgeData?
     public var currentLateralG: Double = 0.0
     public var currentLongitudinalG: Double = 0.0
+    public var currentBPM: Int?
+    public var currentHRVms: Double?
+    public var currentHeartRateZone: HeartRateZone? {
+        currentBPM.map { HeartRateZone.zone(for: $0, maxBPM: wearableManager.maxHeartRateBPM) }
+    }
+
+    // MARK: - Strava-Style Drive Sessions History ("Sessions" Tab)
+    public var sessions: [DriveSessionRecord] = []
+    public var isRecordingFreeSession: Bool = false
+    public var activeSessionElapsedSeconds: Double = 0.0
+    private var activeSessionSamples: [DriveSessionSample] = []
+    private var activeSessionStartedAt: Date?
+    private var activeSessionTitle: String = "Sortie libre"
+    private var activeSessionDistanceMeters: Double = 0.0
+    private var lastSessionSampleDate: Date = .distantPast
+    private var lastSessionSampleCoord: GeoCoordinate?
+    private var smoothedDemoBPM: Double = 82.0
+
+    public var lifetimeSessionsSummary: SessionsLifetimeSummary {
+        let totalDist = sessions.reduce(0.0) { $0 + $1.distanceMeters } / 1000.0
+        let totalDur = sessions.reduce(0.0) { $0 + $1.durationSeconds }
+        let bestSpeed = sessions.map(\.maxSpeedKmh).max() ?? 0.0
+        let bestG = sessions.map(\.maxCombinedG).max() ?? 0.0
+        let peakBPM = sessions.compactMap(\.maxBPM).max()
+        return SessionsLifetimeSummary(
+            totalSessions: sessions.count,
+            totalDistanceKm: totalDist,
+            totalDurationSeconds: totalDur,
+            bestMaxSpeedKmh: bestSpeed,
+            bestCombinedG: bestG,
+            peakBPM: peakBPM
+        )
+    }
 
     // MARK: - Saved & Offline-Enriched Routes ("Itinéraires" Tab)
     public var savedRoutes: [SavedRallyRoute] = []
@@ -299,10 +336,16 @@ public final class RallyAppState {
             self.userAlerts = userAlertsStore.load()
             self.savedRoutes = savedRoutesStore.loadAll()
             self.savedSegments = segmentsStore.loadAll()
+            self.sessions = sessionsStore.loadAll()
         }
         seedDemoSavedRouteIfNeeded()
         seedDemoSegmentIfNeeded()
+        seedDemoSessionIfNeeded()
         rebuildSegmentEngines()
+        setupWearableCallbacks()
+        if !isUITestMode {
+            wearableManager.prepareIfPreviouslyPaired()
+        }
 
         setupSensorCallbacks()
         observeThermalState()
@@ -567,6 +610,7 @@ public final class RallyAppState {
         tripSpeedSampleCount = 0
         isSimulatedDrive = simulated
         navigationPhase = .navigating
+        beginSessionRecording(title: destinationStop?.label ?? pkg.name, startCoord: currentCoordinate ?? displayCoordinate)
         UIApplication.shared.isIdleTimerDisabled = true
         audioOutput.configureAudioSession()
         refreshUpcomingFeatures(atS: 0.0)
@@ -587,6 +631,7 @@ public final class RallyAppState {
     }
 
     public func stopNavigation() {
+        finalizeActiveSessionIfReady(cornersCount: activePackage?.paceNotes.count ?? 0)
         dryRunTask?.cancel()
         dryRunTask = nil
         roadContextTask?.cancel()
@@ -780,6 +825,24 @@ public final class RallyAppState {
                 self.currentLateralG = self.currentLateralG * 0.68 + max(-1.6, min(1.6, simLatG)) * 0.32
                 self.currentLongitudinalG = self.currentLongitudinalG * 0.68 + max(-1.4, min(1.2, simLongG)) * 0.32
 
+                // Synthesize realistic BPM correlated with speed & G-force when no BLE sensor is connected
+                let combG = hypot(self.currentLateralG, self.currentLongitudinalG)
+                if let realBPM = self.wearableManager.latestBPM {
+                    self.currentBPM = realBPM
+                } else {
+                    let targetBPM = max(68.0, min(178.0, 76.0 + (frame.speedMPS * 3.6) * 0.30 + combG * 34.0))
+                    self.smoothedDemoBPM = self.smoothedDemoBPM * 0.86 + targetBPM * 0.14
+                    self.currentBPM = Int(self.smoothedDemoBPM.rounded())
+                }
+
+                self.appendSessionSampleIfNeeded(
+                    coord: frame.coordinate,
+                    speedMPS: frame.speedMPS,
+                    lateralG: self.currentLateralG,
+                    longitudinalG: self.currentLongitudinalG,
+                    timestamp: Date()
+                )
+
                 let frameTimestamp = baseDate.addingTimeInterval(frame.elapsedSimSeconds)
                 self.feedSegmentTimers(
                     coord: frame.coordinate,
@@ -858,6 +921,19 @@ public final class RallyAppState {
 
             self.currentSpeedMPS = fused.speedMPS
             self.recordTripSpeedSample(fused.speedMPS)
+            if self.wearableManager.isDemoBiometricsEnabled && self.wearableManager.latestBPM == nil {
+                let combG = hypot(self.currentLateralG, self.currentLongitudinalG)
+                let targetBPM = max(68.0, min(178.0, 76.0 + (fused.speedMPS * 3.6) * 0.30 + combG * 34.0))
+                self.smoothedDemoBPM = self.smoothedDemoBPM * 0.86 + targetBPM * 0.14
+                self.currentBPM = Int(self.smoothedDemoBPM.rounded())
+            }
+            self.appendSessionSampleIfNeeded(
+                coord: fused.coordinate,
+                speedMPS: fused.speedMPS,
+                lateralG: self.currentLateralG,
+                longitudinalG: self.currentLongitudinalG,
+                timestamp: fused.timestamp
+            )
 
             var matchedS: Double?
             if let pkg = self.activePackage,
@@ -1820,6 +1896,259 @@ public final class RallyAppState {
         savedSegments = [bundle]
         if !isUITestMode {
             segmentsStore.save(bundle)
+        }
+    }
+
+    // MARK: - Wearable / Fitbit BLE & Sessions Recording
+
+    private func setupWearableCallbacks() {
+        wearableManager.onBiometricsUpdate = { [weak self] bpm, hrv in
+            guard let self else { return }
+            self.currentBPM = bpm
+            self.currentHRVms = hrv
+        }
+        wearableManager.onExternalGPSFix = { [weak self] fix, gForce in
+            guard let self else { return }
+            self.sensorManager.ingestExternalGPSFix(fix)
+            if let g = gForce {
+                self.currentLongitudinalG = self.currentLongitudinalG * 0.70 + g.x * 0.30
+                self.currentLateralG = self.currentLateralG * 0.70 + g.y * 0.30
+            }
+        }
+    }
+
+    public func startFreeSession() {
+        guard !isRecordingFreeSession else { return }
+        isRecordingFreeSession = true
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        beginSessionRecording(
+            title: "Session libre \(formatter.string(from: Date()))",
+            startCoord: displayCoordinate ?? currentCoordinate
+        )
+        sensorManager.start()
+        selectedTab = .navigation
+    }
+
+    public func stopFreeSession() {
+        guard isRecordingFreeSession else { return }
+        isRecordingFreeSession = false
+        finalizeActiveSessionIfReady(cornersCount: 0)
+        if !isNavigating {
+            sensorManager.stop()
+        }
+    }
+
+    public func deleteSession(id: UUID) {
+        sessions.removeAll { $0.id == id }
+        if !isUITestMode {
+            sessionsStore.delete(id: id)
+        }
+    }
+
+    public func importSessionFile(url: URL) {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            lastErrorMessage = "Impossible de lire ce fichier de trajet."
+            return
+        }
+        let title = url.deletingPathExtension().lastPathComponent
+        if let rec = SessionsStore.parseImportedTrackOrFitbitTCX(data: data, defaultTitle: title) {
+            sessions.insert(rec, at: 0)
+            if !isUITestMode {
+                sessionsStore.save(rec)
+            }
+        } else {
+            lastErrorMessage = "Format GPX/TCX non reconnu."
+        }
+    }
+
+    public func mergeFitbitHeartRate(from url: URL, into sessionId: UUID) {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url),
+              let idx = sessions.firstIndex(where: { $0.id == sessionId }),
+              let merged = SessionsStore.mergeFitbitBPM(from: data, into: sessions[idx]) else {
+            lastErrorMessage = "Aucune donnée BPM Fitbit trouvée dans ce fichier."
+            return
+        }
+        sessions[idx] = merged
+        if !isUITestMode {
+            sessionsStore.save(merged)
+        }
+    }
+
+    public func makeShareableSessionGPX(for session: DriveSessionRecord) -> ShareableSessionDocument {
+        sessionsStore.exportGPXDocument(for: session)
+    }
+
+    private func beginSessionRecording(title: String, startCoord: GeoCoordinate?) {
+        activeSessionTitle = title
+        activeSessionStartedAt = Date()
+        activeSessionElapsedSeconds = 0.0
+        activeSessionDistanceMeters = 0.0
+        activeSessionSamples.removeAll()
+        lastSessionSampleDate = .distantPast
+        lastSessionSampleCoord = startCoord
+        if let c = startCoord {
+            activeSessionSamples.append(DriveSessionSample(
+                id: 0,
+                timestampOffsetSeconds: 0.0,
+                distanceMeters: 0.0,
+                latitude: c.latitude,
+                longitude: c.longitude,
+                altitudeMeters: c.altitude,
+                speedKmh: currentSpeedMPS * 3.6,
+                lateralG: currentLateralG,
+                longitudinalG: currentLongitudinalG,
+                combinedG: hypot(currentLateralG, currentLongitudinalG),
+                heartRateBPM: currentBPM
+            ))
+        }
+    }
+
+    private func appendSessionSampleIfNeeded(
+        coord: GeoCoordinate,
+        speedMPS: Double,
+        lateralG: Double,
+        longitudinalG: Double,
+        timestamp: Date
+    ) {
+        guard let start = activeSessionStartedAt else { return }
+        guard isNavigating || isRecordingFreeSession else { return }
+
+        activeSessionElapsedSeconds = max(0.0, timestamp.timeIntervalSince(start))
+        let elapsedSinceLast = timestamp.timeIntervalSince(lastSessionSampleDate)
+        let movedMeters = lastSessionSampleCoord.map { GeoMath.haversineDistance(from: $0, to: coord) } ?? 999.0
+        guard elapsedSinceLast >= 0.5 || movedMeters >= 10.0 else { return }
+
+        if let prev = lastSessionSampleCoord {
+            activeSessionDistanceMeters += GeoMath.haversineDistance(from: prev, to: coord)
+        }
+        lastSessionSampleDate = timestamp
+        lastSessionSampleCoord = coord
+
+        activeSessionSamples.append(DriveSessionSample(
+            id: activeSessionSamples.count,
+            timestampOffsetSeconds: activeSessionElapsedSeconds,
+            distanceMeters: activeSessionDistanceMeters,
+            latitude: coord.latitude,
+            longitude: coord.longitude,
+            altitudeMeters: coord.altitude,
+            speedKmh: max(0.0, speedMPS * 3.6),
+            lateralG: lateralG,
+            longitudinalG: longitudinalG,
+            combinedG: hypot(lateralG, longitudinalG),
+            heartRateBPM: currentBPM
+        ))
+    }
+
+    private func finalizeActiveSessionIfReady(cornersCount: Int) {
+        defer {
+            activeSessionStartedAt = nil
+            activeSessionSamples.removeAll()
+            activeSessionElapsedSeconds = 0.0
+            activeSessionDistanceMeters = 0.0
+            lastSessionSampleCoord = nil
+        }
+        guard let startedAt = activeSessionStartedAt,
+              activeSessionSamples.count >= 5,
+              (activeSessionSamples.last?.distanceMeters ?? 0.0) >= 50.0 else { return }
+
+        let sourceLabel: String = {
+            if isSimulatedDrive {
+                return "Simulation + BPM"
+            }
+            if case .connected(_, let kind) = wearableManager.connectionState {
+                return kind == .externalGPS ? "GPS Externe 25 Hz" : "Fitbit / Cardio BLE"
+            }
+            return currentBPM != nil ? "iPhone + Cardio" : "iPhone GPS + IMU"
+        }()
+
+        if let rec = DriveSessionRecord.build(
+            title: activeSessionTitle,
+            startedAt: startedAt,
+            endedAt: Date(),
+            cornersCount: cornersCount,
+            sensorSourceLabel: sourceLabel,
+            samples: activeSessionSamples
+        ) {
+            sessions.insert(rec, at: 0)
+            if !isUITestMode {
+                sessionsStore.save(rec)
+            }
+        }
+    }
+
+    private func seedDemoSessionIfNeeded() {
+        guard sessions.isEmpty,
+              let url = Bundle.main.url(forResource: "col_du_turini_sample", withExtension: "gpx"),
+              let data = try? Data(contentsOf: url),
+              let track = try? GPXParser.parse(data: data),
+              track.points.count >= 10 else { return }
+
+        let pkg = PaceNotePipeline().compile(
+            name: "Col de Turini — Spéciale",
+            points: track.points,
+            vehicle: selectedVehicle,
+            grip: selectedGrip,
+            config: .enrichedRoute
+        )
+        guard pkg.samples.count >= 10 else { return }
+
+        let step = max(1, pkg.samples.count / 90)
+        var samples: [DriveSessionSample] = []
+        var elapsed = 0.0
+        var prevS = 0.0
+        var bpm = 94.0
+        var outIdx = 0
+
+        for idx in stride(from: 0, to: pkg.samples.count, by: step) {
+            let sPt = pkg.samples[idx]
+            let vMPS = idx < pkg.speedProfile.count ? max(8.0, pkg.speedProfile[idx].vTargetMPS) : 16.0
+            let ax = idx < pkg.speedProfile.count ? pkg.speedProfile[idx].axRecommendedMPS2 / 9.80665 : 0.0
+            let latG = max(-1.35, min(1.35, (vMPS * vMPS * sPt.curvature) / 9.80665))
+            let longG = max(-1.15, min(0.85, ax))
+            let combG = hypot(latG, longG)
+            if outIdx > 0 {
+                let ds = max(0.0, sPt.s - prevS)
+                elapsed += ds / vMPS
+            }
+            prevS = sPt.s
+            let targetBPM = max(92.0, min(158.0, 90.0 + (vMPS * 3.6) * 0.28 + combG * 28.0))
+            bpm = bpm * 0.72 + targetBPM * 0.28
+
+            samples.append(DriveSessionSample(
+                id: outIdx,
+                timestampOffsetSeconds: elapsed,
+                distanceMeters: sPt.s,
+                latitude: sPt.latitude,
+                longitude: sPt.longitude,
+                altitudeMeters: sPt.elevation,
+                speedKmh: vMPS * 3.6,
+                lateralG: latG,
+                longitudinalG: longG,
+                combinedG: combG,
+                heartRateBPM: Int(bpm.rounded())
+            ))
+            outIdx += 1
+        }
+
+        let endDate = Date().addingTimeInterval(-3600)
+        let startDate = endDate.addingTimeInterval(-max(1.0, elapsed))
+        if let demo = DriveSessionRecord.build(
+            title: "Col de Turini — Spéciale",
+            startedAt: startDate,
+            endedAt: endDate,
+            cornersCount: pkg.paceNotes.count,
+            sensorSourceLabel: "Démo Fitbit + GPS",
+            samples: samples
+        ) {
+            sessions = [demo]
+            if !isUITestMode {
+                sessionsStore.save(demo)
+            }
         }
     }
 

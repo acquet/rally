@@ -66,6 +66,24 @@ struct SettingsView: View {
                             .foregroundStyle(.cyan)
                     }
 
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            appState.showSensorsSheet = true
+                        }
+                    } label: {
+                        HStack {
+                            Label("Bracelet Fitbit & Capteurs BLE", systemImage: "heart.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.red)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("openSensorsSheetButton")
+
                     if !appState.userAlerts.isEmpty {
                         Button(role: .destructive) {
                             appState.clearUserAlerts()
