@@ -63,10 +63,10 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVAudioPlayer
         }
     }
 
-    /// Plays a subtle dual-tone intercom chime before P0 critical calls (persisted, default true).
+    /// Plays a subtle dual-tone intercom chime before P0 critical calls (persisted, default false).
     public var isIntercomChimeEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(isIntercomChimeEnabled, forKey: "rally.intercomChimeEnabled")
+            UserDefaults.standard.set(isIntercomChimeEnabled, forKey: "rally.intercomChimeEnabled.v2")
         }
     }
 
@@ -103,10 +103,10 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVAudioPlayer
         } else {
             self.isNeuralStudioVoiceEnabled = true
         }
-        if UserDefaults.standard.object(forKey: "rally.intercomChimeEnabled") != nil {
-            self.isIntercomChimeEnabled = UserDefaults.standard.bool(forKey: "rally.intercomChimeEnabled")
+        if UserDefaults.standard.object(forKey: "rally.intercomChimeEnabled.v2") != nil {
+            self.isIntercomChimeEnabled = UserDefaults.standard.bool(forKey: "rally.intercomChimeEnabled.v2")
         } else {
-            self.isIntercomChimeEnabled = true
+            self.isIntercomChimeEnabled = false
         }
         let savedRate = UserDefaults.standard.float(forKey: "rally.speechRate")
         if savedRate >= 0.40 && savedRate <= 0.62 {
