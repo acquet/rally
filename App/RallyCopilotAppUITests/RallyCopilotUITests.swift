@@ -65,19 +65,15 @@ final class RallyCopilotUITests: XCTestCase {
         sleep(1)
         captureScreenshot(named: "06_saved_routes_tab", outputDir: screenshotOutputDir)
 
-        // 5b. Open Interactive Map Route Builder (+ -> Nouvel itinéraire)
-        let addBtn = app.buttons["savedRoutesAddButton"]
+        // 5b. Open Interactive Map Route Builder (1-tap '+')
+        let addBtn = app.navigationBars["Itinéraires"].buttons["savedRoutesAddButton"]
         if addBtn.waitForExistence(timeout: 3.0) {
             addBtn.tap()
-            let newItem = app.buttons["Nouvel itinéraire A → B"]
-            if newItem.waitForExistence(timeout: 3.0) {
-                newItem.tap()
-                XCTAssertTrue(app.buttons["routeBuilderPlacePinButton"].waitForExistence(timeout: 4.0), "Route builder map must open")
-                sleep(2)
-                captureScreenshot(named: "06b_route_builder_map", outputDir: screenshotOutputDir)
-                let cancelBtn = app.buttons["Annuler"]
-                if cancelBtn.exists { cancelBtn.tap() }
-            }
+            XCTAssertTrue(app.buttons["routeBuilderPlacePinButton"].waitForExistence(timeout: 4.0), "Route builder map must open")
+            sleep(2)
+            captureScreenshot(named: "06b_route_builder_map", outputDir: screenshotOutputDir)
+            let cancelBtn = app.buttons["Annuler"]
+            if cancelBtn.exists { cancelBtn.tap() }
         }
 
         // 5c. Open Custom Route Calls Editor

@@ -37,22 +37,23 @@ struct SavedRoutesView: View {
             }
             .navigationTitle("Itinéraires")
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        Button {
-                            showNewRouteSheet = true
-                        } label: {
-                            Label("Nouvel itinéraire A → B", systemImage: "plus.circle")
-                        }
-                        Button {
-                            showGPXImporter = true
-                        } label: {
-                            Label("Importer un fichier .GPX", systemImage: "square.and.arrow.down")
-                        }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        showGPXImporter = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.subheadline.bold())
+                    }
+                    .accessibilityLabel("Importer un GPX")
+                    .accessibilityIdentifier("savedRoutesImportGPXButton")
+
+                    Button {
+                        showNewRouteSheet = true
                     } label: {
                         Image(systemName: "plus")
                             .font(.headline.bold())
                     }
+                    .accessibilityLabel("Nouvel itinéraire")
                     .accessibilityIdentifier("savedRoutesAddButton")
                 }
             }
