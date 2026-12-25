@@ -150,6 +150,8 @@ final class TelemetryTests: XCTestCase {
         let ghost = SegmentTimerEngine.interpolateGhostPose(atElapsedSeconds: 4.0, in: run.samples)
         XCTAssertNotNil(ghost)
         XCTAssertEqual(ghost?.distanceMeters ?? -1.0, 80.0, accuracy: 15.0)
-        XCTAssertEqual(ghost?.headingDegrees ?? -1.0, 0.0, accuracy: 5.0)
+        let ghostHeading = ghost?.headingDegrees ?? -1.0
+        let northError = min(abs(ghostHeading), abs(360.0 - ghostHeading))
+        XCTAssertLessThan(northError, 5.0)
     }
 }
