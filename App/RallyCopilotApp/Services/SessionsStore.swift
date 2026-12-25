@@ -76,7 +76,52 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
     public var maxRPM: Int?
     public var cornersCount: Int
     public var sensorSourceLabel: String
+    public var notes: String?
+    public var isFavorite: Bool?
+    public var drivingScore: Int?
+    public var weatherLabel: String?
+    public var detectedBumpsCount: Int?
     public var samples: [DriveSessionSample]
+
+    public var effectiveDrivingScore: Int {
+        if let saved = drivingScore { return min(100, max(10, saved)) }
+        return Self.computeDrivingScore(samples: samples, maxLateralG: maxLateralG, maxBrakingG: maxBrakingG, averageSpeedKmh: averageSpeedKmh, maxSpeedKmh: maxSpeedKmh)
+    }
+
+    public var speedZonePercentages: (low: Double, medium: Double, fast: Double, attack: Double) {
+        guard !samples.isEmpty else { return (1.0, 0.0, 0.0, 0.0) }
+        var low = 0, med = 0, fast = 0, atk = 0
+        for s in samples {
+            if s.speedKmh < 50.0 { low += 1 }
+            else if s.speedKmh < 80.0 { med += 1 }
+            else if s.speedKmh < 110.0 { fast += 1 }
+            else { atk += 1 }
+        }
+        let n = Double(samples.count)
+        return (Double(low) / n, Double(med) / n, Double(fast) / n, Double(atk) / n)
+    }
+
+    public static func computeDrivingScore(
+        samples: [DriveSessionSample],
+        maxLateralG: Double,
+        maxBrakingG: Double,
+        averageSpeedKmh: Double,
+        maxSpeedKmh: Double
+    ) -> Int {
+        guard samples.count >= 2 else { return 70 }
+        // Smoothness score: reward consistent inputs & clean G buildup
+        var jerkSum = 0.0
+        for i in 1..<samples.count {
+            jerkSum += abs(samples[i].longitudinalG - samples[i - 1].longitudinalG)
+            jerkSum += abs(samples[i].lateralG - samples[i - 1].lateralG)
+        }
+        let avgJerk = jerkSum / Double(max(1, samples.count - 1))
+        let smoothness = max(0.0, min(1.0, 1.0 - (avgJerk / 0.55)))
+        let rhythm = maxSpeedKmh > 10.0 ? max(0.0, min(1.0, averageSpeedKmh / maxSpeedKmh)) : 0.5
+        let gBalance = max(0.0, min(1.0, min(maxLateralG, 1.1) * 0.65 + min(maxBrakingG, 1.0) * 0.35))
+        let raw = 58.0 + smoothness * 20.0 + rhythm * 12.0 + gBalance * 10.0
+        return Int(max(45.0, min(99.0, raw)).rounded())
+    }
 
     public init(
         id: UUID = UUID(),
@@ -100,6 +145,11 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
         maxRPM: Int? = nil,
         cornersCount: Int,
         sensorSourceLabel: String,
+        notes: String? = nil,
+        isFavorite: Bool? = nil,
+        drivingScore: Int? = nil,
+        weatherLabel: String? = nil,
+        detectedBumpsCount: Int? = nil,
         samples: [DriveSessionSample]
     ) {
         self.id = id
@@ -123,6 +173,11 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
         self.maxRPM = maxRPM
         self.cornersCount = cornersCount
         self.sensorSourceLabel = sensorSourceLabel
+        self.notes = notes
+        self.isFavorite = isFavorite
+        self.drivingScore = drivingScore
+        self.weatherLabel = weatherLabel
+        self.detectedBumpsCount = detectedBumpsCount
         self.samples = samples
     }
 
@@ -132,6 +187,8 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
         endedAt: Date,
         cornersCount: Int,
         sensorSourceLabel: String,
+        weatherLabel: String? = nil,
+        detectedBumpsCount: Int? = nil,
         samples: [DriveSessionSample]
     ) -> DriveSessionRecord? {
         guard samples.count >= 2 else { return nil }
@@ -172,6 +229,14 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
         let avgRPM = rpms.isEmpty ? nil : Int((Double(rpms.reduce(0, +)) / Double(rpms.count)).rounded())
         let maxRPM = rpms.max()
 
+        let score = computeDrivingScore(
+            samples: samples,
+            maxLateralG: maxLatG,
+            maxBrakingG: maxBrakeG,
+            averageSpeedKmh: avgSpeed,
+            maxSpeedKmh: maxSpeed
+        )
+
         return DriveSessionRecord(
             title: title,
             startedAt: startedAt,
@@ -193,6 +258,9 @@ public struct DriveSessionRecord: Codable, Hashable, Sendable, Identifiable {
             maxRPM: maxRPM,
             cornersCount: cornersCount,
             sensorSourceLabel: sensorSourceLabel,
+            drivingScore: score,
+            weatherLabel: weatherLabel,
+            detectedBumpsCount: detectedBumpsCount,
             samples: samples
         )
     }
@@ -202,8 +270,11 @@ public struct SessionsLifetimeSummary: Sendable {
     public let totalSessions: Int
     public let totalDistanceKm: Double
     public let totalDurationSeconds: Double
+    public let totalElevationGainM: Int
     public let bestMaxSpeedKmh: Double
     public let bestCombinedG: Double
+    public let averageDrivingScore: Int
+    public let favoriteCount: Int
     public let peakBPM: Int?
 }
 

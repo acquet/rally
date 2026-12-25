@@ -1,12 +1,59 @@
+import Charts
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Strava-style Sessions History & Global Telemetry Tab ("Sessions").
+/// Strava/AiM-style Sessions History & Global Telemetry Tab ("Sessions").
 struct SessionsHistoryView: View {
+    enum SessionFilter: String, CaseIterable, Identifiable {
+        case all = "Toutes"
+        case favorites = "Favoris ★"
+        case withBPM = "BPM"
+        case withOBD = "OBD-II"
+        var id: String { rawValue }
+    }
+
+    enum SessionSort: String, CaseIterable, Identifiable {
+        case recent = "Récentes"
+        case maxSpeed = "V. Max"
+        case distance = "Distance"
+        case maxG = "G Max"
+        case score = "Score"
+        var id: String { rawValue }
+    }
+
     @Bindable var appState: RallyAppState
     @State private var showImporter = false
     @State private var selectedSessionId: UUID?
     @State private var sessionToDelete: DriveSessionRecord?
+    @State private var searchText: String = ""
+    @State private var selectedFilter: SessionFilter = .all
+    @State private var selectedSort: SessionSort = .recent
+
+    private var filteredSessions: [DriveSessionRecord] {
+        var list = appState.sessions
+        switch selectedFilter {
+        case .all: break
+        case .favorites: list = list.filter { $0.isFavorite == true }
+        case .withBPM: list = list.filter { $0.maxBPM != nil }
+        case .withOBD: list = list.filter { $0.maxRPM != nil }
+        }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !q.isEmpty {
+            list = list.filter {
+                $0.title.lowercased().contains(q)
+                    || ($0.notes?.lowercased().contains(q) ?? false)
+                    || $0.sensorSourceLabel.lowercased().contains(q)
+            }
+        }
+        switch selectedSort {
+        case .recent: list.sort { $0.startedAt > $1.startedAt }
+        case .maxSpeed: list.sort { $0.maxSpeedKmh > $1.maxSpeedKmh }
+        case .distance: list.sort { $0.distanceMeters > $1.distanceMeters }
+        case .maxG: list.sort { $0.maxCombinedG > $1.maxCombinedG }
+        case .score: list.sort { $0.effectiveDrivingScore > $1.effectiveDrivingScore }
+        }
+        return list
+    }
 
     var body: some View {
         NavigationStack {
@@ -90,30 +137,68 @@ struct SessionsHistoryView: View {
                     .listRowSeparator(.hidden)
                 }
 
-                // Lifetime Stats Summary
+                // Lifetime Stats Summary (6-tile Dashboard + Recent Activity Chart)
                 let summary = appState.lifetimeSessionsSummary
                 Section("Statistiques globales") {
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                         lifetimeTile(title: "Trajets", value: "\(summary.totalSessions)", color: appState.hudConfig.accentTheme.color)
                         lifetimeTile(title: "Distance", value: String(format: "%.1f km", summary.totalDistanceKm), color: .white)
+                        lifetimeTile(title: "Temps", value: formatTotalDuration(summary.totalDurationSeconds), color: .cyan)
+                        lifetimeTile(title: "Dénivelé +", value: "+\(summary.totalElevationGainM)m", color: .green)
                         lifetimeTile(title: "V. Max", value: "\(Int(summary.bestMaxSpeedKmh.rounded())) km/h", color: .orange)
-                        lifetimeTile(title: "G Max", value: String(format: "%.2f G", summary.bestCombinedG), color: .yellow)
+                        lifetimeTile(title: "Score moy.", value: summary.totalSessions > 0 ? "\(summary.averageDrivingScore)/100" : "—", color: .yellow)
                     }
-                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 4, trailing: 12))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+
+                    if !appState.sessions.isEmpty {
+                        recentActivityChart(sessions: Array(appState.sessions.prefix(8).reversed()))
+                            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 6, trailing: 12))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+                }
+
+                // Filter Chips
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(SessionFilter.allCases) { f in
+                                let active = (selectedFilter == f)
+                                Button {
+                                    selectedFilter = f
+                                } label: {
+                                    Text(f.rawValue)
+                                        .font(.caption.bold())
+                                        .foregroundStyle(active ? .black : .white)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            active ? appState.hudConfig.accentTheme.color : Color.white.opacity(0.10),
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                 }
 
                 // Recorded Sessions History (Strava Feed)
-                Section("Historique des trajets (\(appState.sessions.count))") {
-                    if appState.sessions.isEmpty {
+                let visible = filteredSessions
+                Section("Historique des trajets (\(visible.count))") {
+                    if visible.isEmpty {
                         ContentUnavailableView(
-                            "Aucune session enregistrée",
+                            "Aucune session trouvée",
                             systemImage: "chart.xyaxis.line",
-                            description: Text("Lance un trajet ou une session libre pour voir tes courbes vitesse, forces G et BPM.")
+                            description: Text("Lance un trajet ou ajuste tes filtres pour afficher tes courbes vitesse, forces G, RPM et BPM.")
                         )
                     } else {
-                        ForEach(Array(appState.sessions.enumerated()), id: \.element.id) { idx, session in
+                        ForEach(Array(visible.enumerated()), id: \.element.id) { idx, session in
                             Button {
                                 selectedSessionId = session.id
                             } label: {
@@ -124,7 +209,15 @@ struct SessionsHistoryView: View {
                             .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
-                            .swipeActions {
+                            .swipeActions(edge: .leading) {
+                                Button {
+                                    appState.toggleFavoriteSession(id: session.id)
+                                } label: {
+                                    Label(session.isFavorite == true ? "Retirer" : "Favori", systemImage: "star.fill")
+                                }
+                                .tint(.yellow)
+                            }
+                            .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
                                     sessionToDelete = session
                                 } label: {
@@ -137,6 +230,26 @@ struct SessionsHistoryView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("Sessions")
+            .searchable(text: $searchText, prompt: "Rechercher une session...")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        ForEach(SessionSort.allCases) { s in
+                            Button {
+                                selectedSort = s
+                            } label: {
+                                HStack {
+                                    Text(s.rawValue)
+                                    if selectedSort == s { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down.circle")
+                    }
+                    .accessibilityLabel("Trier les sessions")
+                }
+            }
             .navigationDestination(item: $selectedSessionId) { sid in
                 SessionDetailReplayView(appState: appState, sessionId: sid)
             }
@@ -173,27 +286,65 @@ struct SessionsHistoryView: View {
     private func lifetimeTile(title: String, value: String, color: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.system(size: 10, weight: .bold))
+                .font(.system(size: 9, weight: .bold))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             Text(value)
-                .font(.headline.weight(.black).monospacedDigit())
+                .font(.subheadline.weight(.black).monospacedDigit())
                 .foregroundStyle(color)
                 .lineLimit(1)
+                .minimumScaleFactor(0.75)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
     }
 
+    private func recentActivityChart(sessions: [DriveSessionRecord]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Vitesse max récente (km/h)")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(.secondary)
+            Chart(Array(sessions.enumerated()), id: \.element.id) { idx, s in
+                BarMark(
+                    x: .value("Session", "#\(idx + 1)"),
+                    y: .value("km/h", s.maxSpeedKmh)
+                )
+                .foregroundStyle(appState.hudConfig.accentTheme.color.gradient)
+                .cornerRadius(4)
+            }
+            .chartYAxis(.hidden)
+            .frame(height: 62)
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func formatTotalDuration(_ seconds: Double) -> String {
+        let totalMins = Int(seconds / 60.0)
+        let hrs = totalMins / 60
+        let mins = totalMins % 60
+        return hrs > 0 ? "\(hrs)h\(String(format: "%02d", mins))" : "\(mins) min"
+    }
+
     private func sessionCard(_ session: DriveSessionRecord) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let score = session.effectiveDrivingScore
+        let scoreColor: Color = score >= 82 ? .green : (score >= 68 ? .yellow : .orange)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(session.title)
-                        .font(.headline.bold())
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        if session.isFavorite == true {
+                            Image(systemName: "star.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.yellow)
+                        }
+                        Text(session.title)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
                     HStack(spacing: 6) {
                         Text(Self.dateFormatter.string(from: session.startedAt))
                         Text("•")
@@ -204,9 +355,12 @@ struct SessionsHistoryView: View {
                     .lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
+                Text("\(score)/100")
+                    .font(.system(size: 10, weight: .black).monospacedDigit())
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(scoreColor, in: Capsule())
             }
 
             // Fast GPU Mini-Route Preview Canvas colored by speed
@@ -221,6 +375,9 @@ struct SessionsHistoryView: View {
                 miniStat("Moy", "\(Int(session.averageSpeedKmh.rounded()))", .cyan)
                 miniStat("Max", "\(Int(session.maxSpeedKmh.rounded()))", .orange)
                 miniStat("G max", String(format: "%.1f", session.maxCombinedG), .yellow)
+                if session.elevationGainMeters > 0 {
+                    miniStat("D+", "+\(session.elevationGainMeters)", .green)
+                }
                 if let maxBPM = session.maxBPM {
                     miniStat("BPM", "\(maxBPM)", .red)
                 }

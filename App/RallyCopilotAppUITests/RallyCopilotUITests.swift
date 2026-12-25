@@ -103,12 +103,27 @@ final class RallyCopilotUITests: XCTestCase {
         stopButton.tap()
         XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0))
 
-        // 5. Open "Spéciales" Discovery Tab (List + Interactive Map)
+        // 5. Open "Spéciales" Discovery Tab (List + Official Driver Times Sheet + Interactive Map)
         let exploreTab = app.tabBars.buttons["Spéciales"]
         XCTAssertTrue(exploreTab.waitForExistence(timeout: 4.0), "'Spéciales' tab must exist")
         exploreTab.tap()
         sleep(2)
         captureScreenshot(named: "07_discovery_speciales_list", outputDir: screenshotOutputDir)
+
+        let firstStage = app.buttons["discoveryStageCard_0"]
+        if firstStage.waitForExistence(timeout: 3.0) {
+            firstStage.tap()
+            sleep(2)
+            let officialSection = app.otherElements["officialDriverTimesSection"]
+            if !officialSection.exists {
+                app.swipeUp()
+                sleep(1)
+            }
+            captureScreenshot(named: "07b_stage_detail_official_times", outputDir: screenshotOutputDir)
+            let closeStage = app.buttons["Fermer"]
+            if closeStage.exists { closeStage.tap() }
+            sleep(1)
+        }
 
         let mapSegment = app.segmentedControls["discoveryViewModePicker"].buttons["Carte"]
         if mapSegment.waitForExistence(timeout: 3.0) {

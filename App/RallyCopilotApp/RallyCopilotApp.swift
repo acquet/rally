@@ -95,5 +95,9 @@ struct MainTabView: View {
             WindshieldHUDView(appState: appState)
                 .preferredColorScheme(.dark)
         }
+        .sheet(isPresented: $appState.showCoDriverQuickTuneSheet) {
+            CoDriverQuickTuneSheet(appState: appState)
+                .preferredColorScheme(.dark)
+        }
     }
 }

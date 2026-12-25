@@ -26,6 +26,30 @@ public enum AppTab: Hashable, Sendable {
     case sessions
 }
 
+public enum DrivingPacePreset: String, CaseIterable, Identifiable, Sendable {
+    case touring
+    case sport
+    case attack
+
+    public var id: String { rawValue }
+
+    public var labelFR: String {
+        switch self {
+        case .touring: return "Balade"
+        case .sport: return "Sport"
+        case .attack: return "Attaque"
+        }
+    }
+
+    public var reactionTimeSeconds: Double {
+        switch self {
+        case .touring: return 2.2
+        case .sport: return 1.6
+        case .attack: return 1.1
+        }
+    }
+}
+
 public enum NavigationPhase: Equatable, Sendable {
     case idle
     case pickingOnMap
@@ -48,6 +72,12 @@ public final class RallyAppState {
     public var showMapTemplateSheet: Bool = false
     public var showSensorsSheet: Bool = false
     public var showWindshieldHUD: Bool = false
+    public var showCoDriverQuickTuneSheet: Bool = false
+    public var drivingPacePreset: DrivingPacePreset = .sport
+    public var isAutoBumpDetectionEnabled: Bool = true
+    public var activeSessionBumpsDetected: Int = 0
+    public var latestDetectedBumpBanner: String?
+    private var lastIMUBumpTimestamp: Date = .distantPast
 
     // MARK: - Core Services (Reusing RallyKit Algorithms)
     public let audioOutput = IOSAudioOutput()
@@ -172,17 +202,67 @@ public final class RallyAppState {
     public var lifetimeSessionsSummary: SessionsLifetimeSummary {
         let totalDist = sessions.reduce(0.0) { $0 + $1.distanceMeters } / 1000.0
         let totalDur = sessions.reduce(0.0) { $0 + $1.durationSeconds }
+        let totalElev = sessions.reduce(0) { $0 + $1.elevationGainMeters }
         let bestSpeed = sessions.map(\.maxSpeedKmh).max() ?? 0.0
         let bestG = sessions.map(\.maxCombinedG).max() ?? 0.0
+        let avgScore = sessions.isEmpty ? 0 : Int((Double(sessions.reduce(0) { $0 + $1.effectiveDrivingScore }) / Double(sessions.count)).rounded())
+        let favCount = sessions.filter { $0.isFavorite == true }.count
         let peakBPM = sessions.compactMap(\.maxBPM).max()
         return SessionsLifetimeSummary(
             totalSessions: sessions.count,
             totalDistanceKm: totalDist,
             totalDurationSeconds: totalDur,
+            totalElevationGainM: totalElev,
             bestMaxSpeedKmh: bestSpeed,
             bestCombinedG: bestG,
+            averageDrivingScore: avgScore,
+            favoriteCount: favCount,
             peakBPM: peakBPM
         )
+    }
+
+    public func toggleFavoriteSession(id: UUID) {
+        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[idx].isFavorite = !(sessions[idx].isFavorite ?? false)
+        if !isUITestMode {
+            sessionsStore.save(sessions[idx])
+        }
+    }
+
+    public func updateSessionMetadata(id: UUID, title: String, notes: String) {
+        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            sessions[idx].title = trimmed
+        }
+        let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        sessions[idx].notes = trimmedNotes.isEmpty ? nil : trimmedNotes
+        if !isUITestMode {
+            sessionsStore.save(sessions[idx])
+        }
+    }
+
+    public func applyDrivingPace(_ preset: DrivingPacePreset) {
+        drivingPacePreset = preset
+        audioConfig.reactionTimeSeconds = preset.reactionTimeSeconds
+        syncAudioConfigToScheduler()
+        switch preset {
+        case .touring:
+            selectedVehicle = .touring
+        case .sport:
+            selectedVehicle = .sportRoadCar
+        case .attack:
+            selectedVehicle = .rallyTarmac
+        }
+        Task { @MainActor [weak self] in
+            await self?.recompileActivePackageWithCurrentSettings()
+        }
+    }
+
+    public func adjustReactionTime(delta: Double) {
+        let clamped = min(3.5, max(0.8, ((audioConfig.reactionTimeSeconds + delta) * 10.0).rounded() / 10.0))
+        audioConfig.reactionTimeSeconds = clamped
+        syncAudioConfigToScheduler()
     }
 
     // MARK: - Saved & Offline-Enriched Routes ("Itinéraires" Tab)
@@ -241,10 +321,15 @@ public final class RallyAppState {
         } else {
             cfg.speakTurnByTurnInstructions = false
         }
+        let savedReact = UserDefaults.standard.double(forKey: "rally.reactionTimeSeconds")
+        if savedReact >= 0.8 && savedReact <= 3.5 {
+            cfg.reactionTimeSeconds = savedReact
+        }
         return cfg
     }() {
         didSet {
             UserDefaults.standard.set(audioConfig.speakTurnByTurnInstructions, forKey: "rally.speakTurnByTurnInstructions")
+            UserDefaults.standard.set(audioConfig.reactionTimeSeconds, forKey: "rally.reactionTimeSeconds")
         }
     }
 
@@ -992,6 +1077,22 @@ public final class RallyAppState {
     // MARK: - Live Sensor Callbacks (Passive Foreground Tracking + Active 20 Hz EKF)
 
     private func setupSensorCallbacks() {
+        sensorManager.onHighRateCalibratedIMU = { [weak self] accel, timestamp in
+            guard let self, self.isAutoBumpDetectionEnabled, self.isDrivingSessionActive else { return }
+            let vertG = abs(accel.z) / 9.80665
+            if vertG >= 2.2, timestamp.timeIntervalSince(self.lastIMUBumpTimestamp) >= 4.0 {
+                self.lastIMUBumpTimestamp = timestamp
+                self.activeSessionBumpsDetected += 1
+                self.latestDetectedBumpBanner = "Bosse détectée (IMU \(String(format: "%.1f", vertG)) G)"
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 2_800_000_000)
+                    if let current = self?.latestDetectedBumpBanner, current.hasPrefix("Bosse détectée") {
+                        self?.latestDetectedBumpBanner = nil
+                    }
+                }
+            }
+        }
+
         sensorManager.onStateUpdate = { [weak self] fused, calStatus in
             guard let self else { return }
             self.calibrationStatus = calStatus
@@ -2799,12 +2900,20 @@ public final class RallyAppState {
             return currentBPM != nil ? "iPhone + Cardio" : "iPhone GPS + IMU"
         }()
 
+        let weatherSummary: String? = liveWeather.map {
+            "\(Int($0.temperatureC.rounded()))°C • \($0.humidityPercent)%\($0.isRainingNow ? " • Pluie" : "")"
+        }
+        let bumps = activeSessionBumpsDetected > 0 ? activeSessionBumpsDetected : nil
+        activeSessionBumpsDetected = 0
+
         if let rec = DriveSessionRecord.build(
             title: activeSessionTitle,
             startedAt: startedAt,
             endedAt: Date(),
             cornersCount: cornersCount,
             sensorSourceLabel: sourceLabel,
+            weatherLabel: weatherSummary,
+            detectedBumpsCount: bumps,
             samples: activeSessionSamples
         ) {
             sessions.insert(rec, at: 0)

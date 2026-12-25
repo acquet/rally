@@ -29,6 +29,9 @@ struct SessionDetailReplayView: View {
     @State private var showFitbitImporter: Bool = false
     @State private var compareSessionId: UUID?
     @State private var showComparePicker: Bool = false
+    @State private var showEditSheet: Bool = false
+    @State private var editedTitle: String = ""
+    @State private var editedNotes: String = ""
 
     private var session: DriveSessionRecord? {
         appState.sessions.first(where: { $0.id == sessionId })
@@ -82,6 +85,9 @@ struct SessionDetailReplayView: View {
 
                         // 5. Full Session Summary Grid
                         summaryStatsGrid(for: session, compared: comparedSession)
+
+                        // 6. Driving Score + Speed Zones Breakdown + Debrief Notes
+                        drivingScoreAndZonesCard(for: session)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
@@ -90,6 +96,24 @@ struct SessionDetailReplayView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
+                        Button {
+                            appState.toggleFavoriteSession(id: session.id)
+                        } label: {
+                            Image(systemName: session.isFavorite == true ? "star.fill" : "star")
+                                .foregroundStyle(session.isFavorite == true ? .yellow : .white)
+                        }
+                        .accessibilityLabel("Mettre en favori")
+
+                        Button {
+                            editedTitle = session.title
+                            editedNotes = session.notes ?? ""
+                            showEditSheet = true
+                        } label: {
+                            Image(systemName: "square.and.pencil")
+                        }
+                        .accessibilityLabel("Modifier notes")
+                        .accessibilityIdentifier("editSessionNotesButton")
+
                         Button {
                             if comparedSession != nil {
                                 compareSessionId = nil
@@ -104,19 +128,50 @@ struct SessionDetailReplayView: View {
                         .accessibilityLabel("Comparer deux sessions")
                         .accessibilityIdentifier("compareSessionButton")
 
-                        Button {
-                            showFitbitImporter = true
-                        } label: {
-                            Image(systemName: "heart.text.square")
-                        }
-                        .accessibilityLabel("Importer BPM Fitbit")
-
                         let doc = appState.makeShareableSessionGPX(for: session)
                         ShareLink(item: doc, preview: SharePreview(session.title)) {
                             Image(systemName: "square.and.arrow.up")
                         }
                         .accessibilityLabel("Exporter GPX")
                     }
+                }
+                .sheet(isPresented: $showEditSheet) {
+                    NavigationStack {
+                        Form {
+                            Section("Titre du trajet") {
+                                TextField("Nom de la session", text: $editedTitle)
+                            }
+                            Section("Notes de roulage (pneus, météo, ressenti)") {
+                                TextField("Ex: Pression 2.1 bar, route humide...", text: $editedNotes, axis: .vertical)
+                                    .lineLimit(4...8)
+                            }
+                            Section {
+                                Button {
+                                    showEditSheet = false
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                        showFitbitImporter = true
+                                    }
+                                } label: {
+                                    Label("Importer BPM Fitbit (.TCX / .GPX)", systemImage: "heart.text.square")
+                                }
+                            }
+                        }
+                        .navigationTitle("Modifier la session")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Annuler") { showEditSheet = false }
+                            }
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Enregistrer") {
+                                    appState.updateSessionMetadata(id: session.id, title: editedTitle, notes: editedNotes)
+                                    showEditSheet = false
+                                }
+                            }
+                        }
+                    }
+                    .preferredColorScheme(.dark)
+                    .presentationDetents([.medium])
                 }
                 .sheet(isPresented: $showComparePicker) {
                     NavigationStack {
@@ -453,6 +508,81 @@ struct SessionDetailReplayView: View {
                 .white,
                 delta: cmp.map { String(format: "%+.1fs", session.durationSeconds - $0.durationSeconds) }
             )
+        }
+    }
+
+    private func drivingScoreAndZonesCard(for session: DriveSessionRecord) -> some View {
+        let score = session.effectiveDrivingScore
+        let scoreColor: Color = score >= 82 ? .green : (score >= 68 ? .yellow : .orange)
+        let zones = session.speedZonePercentages
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Score de pilotage")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                    Text("Fluidité, rythme & maîtrise des forces G")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("\(score)/100")
+                    .font(.title3.weight(.black).monospacedDigit())
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(scoreColor, in: Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Répartition des zones de vitesse")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                GeometryReader { geo in
+                    HStack(spacing: 2) {
+                        if zones.low > 0.01 { RoundedRectangle(cornerRadius: 3).fill(.cyan).frame(width: max(4, geo.size.width * zones.low)) }
+                        if zones.medium > 0.01 { RoundedRectangle(cornerRadius: 3).fill(.green).frame(width: max(4, geo.size.width * zones.medium)) }
+                        if zones.fast > 0.01 { RoundedRectangle(cornerRadius: 3).fill(.orange).frame(width: max(4, geo.size.width * zones.fast)) }
+                        if zones.attack > 0.01 { RoundedRectangle(cornerRadius: 3).fill(.red).frame(width: max(4, geo.size.width * zones.attack)) }
+                    }
+                }
+                .frame(height: 12)
+
+                HStack(spacing: 10) {
+                    zoneLegend("<50", zones.low, .cyan)
+                    zoneLegend("50-80", zones.medium, .green)
+                    zoneLegend("80-110", zones.fast, .orange)
+                    zoneLegend(">110", zones.attack, .red)
+                }
+            }
+
+            if let weather = session.weatherLabel {
+                Label(weather, systemImage: "cloud.sun.fill")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.cyan)
+            }
+            if let bumps = session.detectedBumpsCount, bumps > 0 {
+                Label("\(bumps) bosse\(bumps > 1 ? "s" : "") détectée\(bumps > 1 ? "s" : "") (IMU)", systemImage: "waveform.path.ecg")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.yellow)
+            }
+            if let notes = session.notes, !notes.isEmpty {
+                Divider().overlay(Color.white.opacity(0.12))
+                Text(notes)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.9))
+            }
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func zoneLegend(_ label: String, _ frac: Double, _ color: Color) -> some View {
+        HStack(spacing: 3) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text("\(label) \(Int((frac * 100.0).rounded()))%")
+                .font(.system(size: 9, weight: .bold).monospacedDigit())
+                .foregroundStyle(.secondary)
         }
     }
 

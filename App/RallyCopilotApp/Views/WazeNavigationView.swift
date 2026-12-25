@@ -1158,9 +1158,14 @@ struct WazeNavigationView: View {
                 chronoLiveStripIfNeeded
             }
 
-            // Primary Rally Next-Call Card
+            // Primary Rally Next-Call Card (tap to open live Quick-Tune Timing / Pace / Notation)
             if let note = appState.upcomingPaceNote {
                 topPaceNoteCard(note, distanceOverride: nil)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        appState.showCoDriverQuickTuneSheet = true
+                    }
             } else {
                 HStack(spacing: 10) {
                     Image(systemName: "waveform.path.ecg")
@@ -1179,6 +1184,22 @@ struct WazeNavigationView: View {
             // WRC 3-Corner Visual Horizon Strip ("Séquence Virages")
             if appState.hudConfig.showCornerSequenceStrip && !appState.upcomingPaceNotesSequence.isEmpty {
                 wrcCornerSequenceStrip(notes: appState.upcomingPaceNotesSequence, referenceS: appState.currentDistanceS)
+            }
+
+            // Transient IMU vertical shock bump alert banner
+            if let bump = appState.latestDetectedBumpBanner {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.caption.bold())
+                        .foregroundStyle(.yellow)
+                    Text(bump)
+                        .font(.caption2.bold())
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(cardBgColor, in: Capsule())
+                .overlay(Capsule().stroke(.yellow.opacity(0.75), lineWidth: 1.2))
             }
 
             // Custom Waypoint Call live banner (purple accent)
@@ -1738,6 +1759,7 @@ struct WazeNavigationView: View {
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     appState.manualStartArmedSegment()
                 } label: {
                     Text("Top")
@@ -1787,6 +1809,7 @@ struct WazeNavigationView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Button {
+                        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
                         appState.manualStopActiveSegment()
                     } label: {
                         Text("Stop")
@@ -1905,6 +1928,7 @@ struct WazeNavigationView: View {
 
     private func windshieldHUDCircleButton(identifier: String) -> some View {
         Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             appState.showWindshieldHUD = true
         } label: {
             Text("HUD")

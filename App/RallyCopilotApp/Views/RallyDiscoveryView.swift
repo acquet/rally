@@ -361,6 +361,19 @@ struct RallyDiscoveryView: View {
                             .font(.caption2.bold().monospacedDigit())
                             .foregroundStyle(.green)
                     }
+                    if let top = stage.resolvedOfficialTimes.first {
+                        HStack(spacing: 3) {
+                            Image(systemName: "trophy.fill")
+                                .font(.system(size: 8))
+                                .foregroundStyle(.yellow)
+                            Text(top.formattedTime)
+                                .font(.caption2.weight(.black).monospacedDigit())
+                                .foregroundStyle(.yellow)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.yellow.opacity(0.14), in: Capsule())
+                    }
                     Spacer()
                     HStack(spacing: 2) {
                         ForEach(1...5, id: \.self) { star in
@@ -528,6 +541,9 @@ struct RallyStageDetailSheet: View {
                     .padding(10)
                     .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
 
+                    // Official Pro Driver Times Leaderboard
+                    officialTimesSection
+
                     if isWorking {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
@@ -629,6 +645,112 @@ struct RallyStageDetailSheet: View {
                 fitPreviewCamera()
             }
         }
+    }
+
+    private var officialTimesSection: some View {
+        let times = stage.resolvedOfficialTimes
+        let matchingSegment = appState.savedSegments.first {
+            $0.segment.name.lowercased() == stage.name.lowercased()
+        }
+        let userPBSeconds = matchingSegment?.stats.personalBestTimeSeconds
+        let topProSeconds = times.first?.timeSeconds
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Temps des pilotes officiels", systemImage: "trophy.fill")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.yellow)
+                Spacer()
+                if times.contains(where: { $0.isOfficialArchive }) {
+                    Text("Archive WRC/FFSA")
+                        .font(.system(size: 9, weight: .black))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.yellow, in: Capsule())
+                } else {
+                    Text("Réf. Pro")
+                        .font(.system(size: 9, weight: .black))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.cyan, in: Capsule())
+                }
+            }
+
+            ForEach(times) { entry in
+                HStack(spacing: 8) {
+                    Text(entry.rank == 1 ? "🥇" : (entry.rank == 2 ? "🥈" : "🥉"))
+                        .font(.callout)
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Text(entry.driverName)
+                                .font(.caption.bold())
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text(entry.category)
+                                .font(.system(size: 8, weight: .black))
+                                .foregroundStyle(entry.isOfficialArchive ? .yellow : .cyan)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background((entry.isOfficialArchive ? Color.yellow : Color.cyan).opacity(0.16), in: Capsule())
+                        }
+                        Text("\(entry.car) • \(entry.year)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(entry.formattedTime)
+                            .font(.caption.weight(.black).monospacedDigit())
+                            .foregroundStyle(entry.rank == 1 ? .yellow : .white)
+                        Text("\(entry.averageSpeedKmh(lengthKm: stage.lengthKm)) km/h moy.")
+                            .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 3)
+            }
+
+            if let pb = userPBSeconds {
+                Divider().overlay(Color.white.opacity(0.14))
+                let delta = topProSeconds.map { pb - $0 }
+                HStack(spacing: 8) {
+                    Image(systemName: "person.fill")
+                        .font(.caption.bold())
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Toi (Record PB)")
+                            .font(.caption.bold())
+                            .foregroundStyle(.green)
+                        Text("Ton meilleur chrono sur ce segment")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(OfficialDriverTime(id: "user", rank: 0, driverName: "", car: "", category: "", timeSeconds: pb, year: 2026).formattedTime)
+                            .font(.caption.weight(.black).monospacedDigit())
+                            .foregroundStyle(.green)
+                        if let delta {
+                            Text(String(format: "%+.1fs vs #1", delta))
+                                .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                .foregroundStyle(delta <= 0 ? .green : .orange)
+                        }
+                    }
+                }
+            }
+
+            Text("Temps réalisés sur routes fermées en compétition officielle — respectez toujours le Code de la route.")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .padding(.top, 2)
+        }
+        .padding(12)
+        .background(Color.yellow.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.yellow.opacity(0.28), lineWidth: 1))
+        .accessibilityIdentifier("officialDriverTimesSection")
     }
 
     private func detailTile(_ title: String, _ value: String, _ color: Color) -> some View {
