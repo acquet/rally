@@ -8,9 +8,10 @@ on:
   workflow_dispatch:
 
 jobs:
-  test-rallykit:
-    name: RallyKit Unit Tests (Swift 6)
+  ios-ci:
+    name: RallyKit Tests, iOS IPA Build & Simulator UI Tests
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - name: Show Swift version
@@ -18,13 +19,6 @@ jobs:
       - name: Run RallyKit unit tests
         working-directory: Packages/RallyKit
         run: swift test --enable-code-coverage
-
-  build-ios-ipa:
-    name: Build iOS App (.ipa for Sideloadly / AltStore)
-    runs-on: macos-15
-    needs: test-rallykit
-    steps:
-      - uses: actions/checkout@v5
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate Xcode project
@@ -59,18 +53,6 @@ jobs:
           name: RallyCopilotApp-iOS-IPA
           path: App/dist/RallyCopilotApp.ipa
           retention-days: 30
-
-  ui-simulator-tests:
-    name: iOS Simulator UI & Car-Drive Simulation + Screenshots
-    runs-on: macos-15
-    needs: test-rallykit
-    steps:
-      - uses: actions/checkout@v5
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Generate Xcode project
-        working-directory: App
-        run: xcodegen generate
       - name: Boot iPhone Simulator & seed GPS route location
         run: |
           SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
