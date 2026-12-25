@@ -293,10 +293,13 @@ public struct VehicleEKF: Sendable {
         let lead = min(max(0.0, maxLeadSeconds), max(0.0, now.timeIntervalSince(refTime)))
         if lead > 0.01 && state.speedMPS >= 2.0 {
             let dist = state.speedMPS * lead
-            let newEast = state.east + dist * cos(x[3])
-            let newNorth = state.north + dist * sin(x[3])
+            let omega = min(1.2, max(-1.2, lastYawRateRadS - x[4]))
+            let psiMid = x[3] + 0.5 * omega * lead
+            let newEast = state.east + dist * cos(psiMid)
+            let newNorth = state.north + dist * sin(psiMid)
             state.east = newEast
             state.north = newNorth
+            state.headingDegrees = mathRadiansToCompass(GeoMath.wrapRadians(x[3] + omega * lead))
             state.coordinate = proj.toGeodetic(ENUCoordinate(east: newEast, north: newNorth, up: 0.0))
         }
         return state

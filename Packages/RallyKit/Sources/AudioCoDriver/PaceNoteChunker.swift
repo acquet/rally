@@ -52,7 +52,8 @@ public enum PaceNoteChunker {
         while idx < notes.count {
             var group: [PaceNote] = [notes[idx]]
 
-            // Group tightly chained corners ("sur" / "et") up to 2–3 corners max while spoken time fits!
+            // Group tightly chained corners ("sur" / "et"): cap at 2 if spoken duration exceeds 3.2 s
+            // (allow a 3rd corner only for short linked chicanes).
             while group.count < 3 && idx + 1 < notes.count {
                 let current = notes[idx]
                 guard let conn = current.connector else { break }
@@ -61,6 +62,13 @@ public enum PaceNoteChunker {
                 case .distance: false
                 }
                 guard shouldChain else { break }
+                let candidateGroup = group + [notes[idx + 1]]
+                if group.count >= 2 && !current.modifiers.contains(.chicane) {
+                    let candidateText = renderGroup(candidateGroup, verbosity: config.verbosity, notationSystem: notationSystem, languageCode: config.languageCode)
+                    if estimateDuration(for: candidateText, cadence: config.speechCadenceMultiplier) > 3.2 {
+                        break
+                    }
+                }
                 idx += 1
                 group.append(notes[idx])
             }
@@ -124,8 +132,28 @@ public enum PaceNoteChunker {
                 parts.append("\(capDir) \(note.notationValue)")
             }
 
+            if note.severity == .grade6
+                && note.brakingLevel == .none
+                && verbosity != .essential
+                && !note.modifiers.contains(.dontCut)
+                && note.hazards.isEmpty {
+                parts.append(isFrench ? "à fond" : "flat")
+            }
+
             if verbosity != .essential {
-                for mod in note.modifiers {
+                // Prioritize & cap modifiers to at most 2 high-value items so calls stay crisp and punchy
+                let prioritized = note.modifiers
+                    .filter { mod in
+                        switch mod {
+                        case .kink, .banked: return false
+                        case .offCamber: return verbosity == .complete
+                        default: return true
+                        }
+                    }
+                    .sorted { modifierPriorityRank($0) < modifierPriorityRank($1) }
+                    .prefix(2)
+
+                for mod in prioritized {
                     switch mod {
                     case .tightens(let to):
                         if let to {
@@ -152,7 +180,7 @@ public enum PaceNoteChunker {
                         parts.append(isFrench ? "plonge" : "drops")
                     case .dontCut:
                         parts.append(isFrench ? "ne pas couper" : "don't cut")
-                    case .offCamber where verbosity == .complete:
+                    case .offCamber:
                         parts.append(isFrench ? "dévers extérieur" : "off-camber")
                     case .chicane:
                         parts.append("chicane")
@@ -172,6 +200,8 @@ public enum PaceNoteChunker {
                 clause += isFrench ? ", gros frein" : ", hard brake"
             } else if note.brakingLevel == .brake && verbosity != .essential {
                 clause += isFrench ? ", frein" : ", brake"
+            } else if note.brakingLevel == .lift && note.severity <= .grade5 && verbosity != .essential {
+                clause += isFrench ? ", soulage" : ", lift"
             }
 
             if verbosity == .complete && !note.blindFlags.isEmpty {
@@ -195,7 +225,7 @@ public enum PaceNoteChunker {
                 case .distance(let m): clause += isFrench ? ", \(m) mètres" : ", \(m)"
                 }
             } else if isLastInGroup && verbosity != .essential, let conn = note.connector {
-                if case .distance(let m) = conn, m <= 250 {
+                if case .distance(let m) = conn, m >= 40 && m <= 200 {
                     clause += isFrench ? ", \(m) mètres" : ", \(m)"
                 }
             }
@@ -203,6 +233,19 @@ public enum PaceNoteChunker {
         }
 
         return segments.joined(separator: " ")
+    }
+
+    private static func modifierPriorityRank(_ mod: CornerModifier) -> Int {
+        switch mod {
+        case .tightens, .opens: return 0
+        case .doubleApex, .lateApex: return 1
+        case .overCrest, .intoDip, .plunge: return 2
+        case .veryLong, .long: return 3
+        case .dontCut: return 4
+        case .chicane: return 5
+        case .offCamber: return 6
+        case .banked, .kink: return 7
+        }
     }
 
     private static func renderUrgentShort(_ note: PaceNote, languageCode: String) -> String {

@@ -18,6 +18,17 @@ public struct InstalledVoiceOption: Identifiable, Hashable, Sendable {
 public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
     private var isCategoryConfigured = false
+    private var chimeEngine: AVAudioEngine?
+    private var chimePlayer: AVAudioPlayerNode?
+    private var chimeBuffer: AVAudioPCMBuffer?
+    private let isUITestMode = ProcessInfo.processInfo.arguments.contains("-UITestMode")
+
+    /// Plays a subtle dual-tone intercom chime before P0 critical calls (persisted, default true).
+    public var isIntercomChimeEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(isIntercomChimeEnabled, forKey: "rally.intercomChimeEnabled")
+        }
+    }
 
     /// User-selected voice identifier (persisted). Nil = auto-select best French neural voice.
     public var selectedVoiceIdentifier: String? {
@@ -44,6 +55,11 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
 
     public override init() {
         self.selectedVoiceIdentifier = UserDefaults.standard.string(forKey: "rally.voiceIdentifier")
+        if UserDefaults.standard.object(forKey: "rally.intercomChimeEnabled") != nil {
+            self.isIntercomChimeEnabled = UserDefaults.standard.bool(forKey: "rally.intercomChimeEnabled")
+        } else {
+            self.isIntercomChimeEnabled = true
+        }
         let savedRate = UserDefaults.standard.float(forKey: "rally.speechRate")
         if savedRate >= 0.40 && savedRate <= 0.65 {
             self.baseSpeechRate = savedRate
@@ -116,6 +132,10 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
         if interruptCurrent && synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        var chimePlayed = false
+        if isIntercomChimeEnabled && !isUITestMode && announcement.priority == .p0Critical {
+            chimePlayed = playIntercomChime()
+        }
         let smoothText = normalizeNaturalFrenchProsody(announcement.text)
         let utterance = AVSpeechUtterance(string: smoothText)
         utterance.voice = resolvedVoice(for: languageCode)
@@ -124,9 +144,77 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
         utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(0.42, baseSpeechRate + urgentBoost))
         // Slightly calmer/warmer human vocal pitch (0.98) for normal calls, crisp (1.03) for P0 urgent alerts
         utterance.pitchMultiplier = announcement.priority == .p0Critical ? 1.03 : 0.98
-        utterance.preUtteranceDelay = 0.0
+        utterance.preUtteranceDelay = chimePlayed ? 0.14 : 0.0
         utterance.postUtteranceDelay = 0.08
         synthesizer.speak(utterance)
+    }
+
+    /// Synthesizes & plays a zero-asset dual-tone rally intercom chime (880 Hz 55 ms + 1175 Hz 70 ms).
+    @discardableResult
+    private func playIntercomChime() -> Bool {
+        if chimeBuffer == nil {
+            chimeBuffer = Self.makeIntercomChimeBuffer()
+        }
+        guard let buffer = chimeBuffer else { return false }
+        if chimeEngine == nil || chimePlayer == nil {
+            let engine = AVAudioEngine()
+            let player = AVAudioPlayerNode()
+            engine.attach(player)
+            engine.connect(player, to: engine.mainMixerNode, format: buffer.format)
+            chimeEngine = engine
+            chimePlayer = player
+        }
+        guard let engine = chimeEngine, let player = chimePlayer else { return false }
+        do {
+            if !engine.isRunning {
+                try engine.start()
+            }
+            if player.isPlaying {
+                player.stop()
+            }
+            player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+            player.play()
+            return true
+        } catch {
+            chimeEngine = nil
+            chimePlayer = nil
+            return false
+        }
+    }
+
+    private static func makeIntercomChimeBuffer() -> AVAudioPCMBuffer? {
+        let sampleRate = 44_100.0
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
+            return nil
+        }
+        let tone1Frames = Int(sampleRate * 0.055)
+        let gapFrames = Int(sampleRate * 0.015)
+        let tone2Frames = Int(sampleRate * 0.070)
+        let totalFrames = tone1Frames + gapFrames + tone2Frames
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(totalFrames)),
+              let channel = buffer.floatChannelData?[0] else {
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(totalFrames)
+
+        let peak: Double = 0.20
+        for i in 0..<totalFrames {
+            let sample: Double
+            if i < tone1Frames {
+                let u = Double(i) / Double(max(1, tone1Frames - 1))
+                let env = 0.5 * (1.0 - cos(2.0 * .pi * u))
+                sample = peak * env * sin(2.0 * .pi * 880.0 * Double(i) / sampleRate)
+            } else if i < tone1Frames + gapFrames {
+                sample = 0.0
+            } else {
+                let j = i - tone1Frames - gapFrames
+                let u = Double(j) / Double(max(1, tone2Frames - 1))
+                let env = 0.5 * (1.0 - cos(2.0 * .pi * u))
+                sample = peak * env * sin(2.0 * .pi * 1175.0 * Double(j) / sampleRate)
+            }
+            channel[i] = Float(sample)
+        }
+        return buffer
     }
 
     /// Immediate voice preview helper for Waypoint Editor and Settings.
@@ -196,6 +284,8 @@ public final class IOSAudioOutput: NSObject, CoDriverSpeechOutput, AVSpeechSynth
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isCategoryConfigured = false
+                self?.chimeEngine = nil
+                self?.chimePlayer = nil
                 self?.configureAudioSession()
             }
         }

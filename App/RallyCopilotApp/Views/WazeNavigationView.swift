@@ -57,7 +57,7 @@ struct WazeNavigationView: View {
     }
 
     private var isHeadingUpLocked: Bool {
-        (appState.navigationPhase == .navigating || appState.navigationPhase == .idle)
+        (appState.navigationPhase == .navigating || appState.navigationPhase == .freeRide || appState.navigationPhase == .idle)
             && isFollowingUser
             && is3DMode
     }
@@ -67,7 +67,7 @@ struct WazeNavigationView: View {
     }
 
     private var shouldShowRecenterButton: Bool {
-        !isFollowingUser || (appState.navigationPhase == .navigating && !is3DMode)
+        !isFollowingUser || ((appState.navigationPhase == .navigating || appState.navigationPhase == .freeRide) && !is3DMode)
     }
 
     var body: some View {
@@ -103,6 +103,12 @@ struct WazeNavigationView: View {
                     Spacer(minLength: 4)
                     navigatingFloatingControls
                     navigatingBottomTripBar
+                case .freeRide:
+                    freeRideTopGuidanceStack
+                    errorAndPermissionBanners
+                    Spacer(minLength: 4)
+                    navigatingFloatingControls
+                    freeRideBottomBar
                 }
             }
             .padding(.horizontal, 12)
@@ -151,7 +157,7 @@ struct WazeNavigationView: View {
             case .previewingRoute:
                 isFollowingUser = false
                 fitRoutePreview(animated: false)
-            case .navigating:
+            case .navigating, .freeRide:
                 recenterNonce &+= 1
                 isFollowingUser = true
                 is3DMode = true
@@ -186,8 +192,38 @@ struct WazeNavigationView: View {
 
     private var navigationMap: some View {
         Map(position: $cameraPosition) {
-            if !appState.isSimulatedDrive {
+            if !appState.isSimulatedDrive && activeCarCoordinate == nil {
                 UserAnnotation()
+            }
+
+            // Free Ride Live Forward Horizon & Severity-Colored Curves
+            if appState.navigationPhase == .freeRide,
+               appState.freeRideHorizonSamples.count >= 2 {
+                let frCoords = appState.freeRideHorizonSamples.map {
+                    CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+                }
+                let frChunks = chunkedCoordinates(frCoords, chunkSize: 180)
+                ForEach(Array(frChunks.enumerated()), id: \.offset) { _, chunk in
+                    if chunk.count >= 2 {
+                        MapPolyline(coordinates: chunk)
+                            .stroke(
+                                accentColor.opacity(0.82),
+                                style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
+                            )
+                    }
+                }
+                if appState.hudConfig.showCornerSeverityColors {
+                    ForEach(appState.freeRidePaceNotes) { note in
+                        let segCoords = cornerCoordinates(for: note, in: appState.freeRideHorizonSamples)
+                        if segCoords.count >= 2 {
+                            MapPolyline(coordinates: segCoords)
+                                .stroke(
+                                    RallyTheme.color(for: note.severity),
+                                    style: StrokeStyle(lineWidth: 7.5, lineCap: .round, lineJoin: .round)
+                                )
+                        }
+                    }
+                }
             }
 
             // Active Route Polyline & Severity-Colored Corners (chunked to prevent MapKit decimation on long routes!)
@@ -436,7 +472,7 @@ struct WazeNavigationView: View {
 
     private func applyCamera(at car: GeoCoordinate, heading: Double, forced: Bool) {
         let speedKmh = appState.currentSpeedMPS * 3.6
-        let isNav = (appState.navigationPhase == .navigating)
+        let isNav = (appState.navigationPhase == .navigating || appState.navigationPhase == .freeRide)
         let lookaheadMeters = isNav
             ? min(90.0, max(28.0, 28.0 + speedKmh * 0.55))
             : min(65.0, max(20.0, 20.0 + speedKmh * 0.45))
@@ -559,6 +595,7 @@ struct WazeNavigationView: View {
                 settingsCircleButton
             }
             weatherAndCompassSubRow
+            weatherGripAdvisorBanner
             if appState.isRecordingFreeSession {
                 HStack(spacing: 8) {
                     Circle().fill(.red).frame(width: 8, height: 8)
@@ -631,28 +668,46 @@ struct WazeNavigationView: View {
                     Button {
                         appState.preferSmallRoads.toggle()
                     } label: {
-                        Label("Petites routes", systemImage: "road.lanes.curved.right")
-                            .font(.caption.bold())
-                            .lineLimit(1)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(
-                                appState.preferSmallRoads ? Color.cyan.opacity(0.24) : Color.white.opacity(0.08),
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule().stroke(appState.preferSmallRoads ? Color.cyan : Color.white.opacity(0.18), lineWidth: 1.2)
-                            )
-                            .foregroundStyle(appState.preferSmallRoads ? .cyan : .secondary)
+                        HStack(spacing: 5) {
+                            Image(systemName: "road.lanes.curved.right")
+                                .font(.caption.bold())
+                            Text("Petites routes")
+                                .font(.caption.bold())
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            appState.preferSmallRoads ? Color.cyan.opacity(0.24) : Color.white.opacity(0.08),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().stroke(appState.preferSmallRoads ? Color.cyan : Color.white.opacity(0.18), lineWidth: 1.2)
+                        )
+                        .foregroundStyle(appState.preferSmallRoads ? Color.cyan : Color.secondary)
                     }
                     .accessibilityIdentifier("smallRoadsPill")
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
-                    Text(appState.preferSmallRoads ? "Routes sinueuses privilégiées" : "Trajet le plus rapide")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    Button {
+                        appState.startFreeRide()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.caption.bold())
+                            Text("Free Ride")
+                                .font(.caption.weight(.black))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.green.opacity(0.24), in: Capsule())
+                        .overlay(Capsule().stroke(Color.green, lineWidth: 1.4))
+                        .foregroundStyle(Color.green)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("startFreeRideButton")
                 }
             }
             .padding(12)
@@ -1028,6 +1083,7 @@ struct WazeNavigationView: View {
 
             // Dedicated slim Weather + Compass micro-row (never crowds the 390 pt top bar)
             weatherAndCompassSubRow
+            weatherGripAdvisorBanner
 
             // Recording segment or live Chrono strip
             if appState.isRecordingNewSegment {
@@ -1038,7 +1094,7 @@ struct WazeNavigationView: View {
 
             // Primary Rally Next-Call Card
             if let note = appState.upcomingPaceNote {
-                topPaceNoteCard(note)
+                topPaceNoteCard(note, distanceOverride: nil)
             } else {
                 HStack(spacing: 10) {
                     Image(systemName: "waveform.path.ecg")
@@ -1052,6 +1108,11 @@ struct WazeNavigationView: View {
                 .padding(12)
                 .background(cardBgColor, in: RoundedRectangle(cornerRadius: 16))
                 .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.2), lineWidth: cardStrokeWidth))
+            }
+
+            // WRC 3-Corner Visual Horizon Strip ("Séquence Virages")
+            if appState.hudConfig.showCornerSequenceStrip && !appState.upcomingPaceNotesSequence.isEmpty {
+                wrcCornerSequenceStrip(notes: appState.upcomingPaceNotesSequence, referenceS: appState.currentDistanceS)
             }
 
             // Custom Waypoint Call live banner (purple accent)
@@ -1086,13 +1147,174 @@ struct WazeNavigationView: View {
                 turnByTurnGPSStrip(navStep)
             }
 
-            // Next corner preview ("ENSUITE")
+            // Fallback single-line next corner preview ("ENSUITE") only when 3-Corner WRC strip is hidden
             if appState.hudConfig.showEnsuiteStrip,
+               !(appState.hudConfig.showCornerSequenceStrip && !appState.upcomingPaceNotesSequence.isEmpty),
                !(appState.hudConfig.showRadarAlerts && appState.upcomingSpeedCamera != nil),
                let nextNote = appState.nextPaceNotePreview {
                 ensuiteNextCornerStrip(nextNote)
             }
         }
+    }
+
+    // MARK: - Phase 5: Mode 1 Free Ride Overlays (No Destination Main-Road Rally Calls)
+
+    private var freeRideTopGuidanceStack: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                if appState.isSimulatedDrive {
+                    Button {
+                        appState.toggleSimulationSpeed()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle().fill(.yellow).frame(width: 7, height: 7)
+                            Text("SIM \(Int(appState.simulationSpeedMultiplier))x")
+                                .font(.caption2.bold().monospacedDigit())
+                                .foregroundStyle(.yellow)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(cardBgColor, in: Capsule())
+                        .overlay(Capsule().stroke(.yellow.opacity(0.5), lineWidth: 1))
+                    }
+                } else {
+                    gpsStatusBadge
+                }
+
+                HStack(spacing: 4) {
+                    Circle().fill(.green).frame(width: 7, height: 7)
+                    Text("FREE RIDE")
+                        .font(.caption2.weight(.black))
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(cardBgColor, in: Capsule())
+                .overlay(Capsule().stroke(.green.opacity(0.6), lineWidth: 1.2))
+                .accessibilityIdentifier("freeRideBadge")
+
+                Spacer(minLength: 2)
+                mapTemplateCircleButton(identifier: "frMapTemplateButton")
+                trafficToggleCircleButton(identifier: "frTrafficToggleButton")
+                muteCircleButton(identifier: "frAudioToggleButton")
+                settingsCircleButton
+            }
+
+            weatherAndCompassSubRow
+            weatherGripAdvisorBanner
+
+            if let note = appState.upcomingPaceNote {
+                topPaceNoteCard(note, distanceOverride: max(0.0, note.distanceStart))
+            } else {
+                HStack(spacing: 10) {
+                    Image(systemName: appState.isFreeRideOffRoadPaused ? "parkingsign.circle.fill" : "waveform.path.ecg")
+                        .foregroundStyle(appState.isFreeRideOffRoadPaused ? .orange : .green)
+                    Text(
+                        appState.isFreeRideOffRoadPaused
+                            ? "Free Ride en pause (parking / hors route)"
+                            : (appState.upcomingFreeRideRoundaboutMeters.map { "Rond-point dans \(Int($0.rounded())) m" } ?? "Route principale — Free Ride actif")
+                    )
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    Spacer()
+                }
+                .padding(12)
+                .background(cardBgColor, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.green.opacity(0.45), lineWidth: cardStrokeWidth))
+            }
+
+            if appState.hudConfig.showCornerSequenceStrip && !appState.upcomingPaceNotesSequence.isEmpty {
+                wrcCornerSequenceStrip(notes: appState.upcomingPaceNotesSequence, referenceS: 0.0)
+            }
+
+            if let comm = appState.upcomingCommunityAlert {
+                upcomingCommunityAlertBanner(alert: comm.alert, distanceMeters: comm.distanceMeters)
+            }
+            if appState.hudConfig.showRadarAlerts, let radar = appState.upcomingSpeedCamera {
+                upcomingRadarBanner(camera: radar.camera, distanceMeters: radar.distanceMeters)
+            }
+            if appState.isFreeRideAmbiguousFork {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.caption.bold())
+                        .foregroundStyle(.yellow)
+                    Text("Bifurcation devant — suivi de l'axe principal")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.yellow)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(cardBgColor, in: Capsule())
+                .overlay(Capsule().stroke(.yellow.opacity(0.5), lineWidth: 1))
+            }
+        }
+    }
+
+    private var freeRideBottomBar: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(appState.freeRideRoadLabel)
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    Text(appState.freeRideHorizonMeters > 0 ? "Horizon \(Int(appState.freeRideHorizonMeters.rounded())) m" : "Acquisition carte...")
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                    if appState.freeRidePaceNotes.count > 0 {
+                        Text("• \(appState.freeRidePaceNotes.count) vir.")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.cyan)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if !appState.isSimulatedDrive {
+                Button {
+                    appState.switchLiveFreeRideToSimulation()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "play.fill")
+                            .font(.caption2.bold())
+                        Text("Simuler")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                }
+                .buttonStyle(.bordered)
+                .tint(.cyan)
+                .accessibilityIdentifier("simulateFreeRideButton")
+            }
+
+            Button {
+                appState.stopFreeRide()
+            } label: {
+                Label("Arrêter", systemImage: "stop.fill")
+                    .font(.subheadline.bold())
+                    .lineLimit(1)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .accessibilityIdentifier("stopFreeRideButton")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(cardBgColor, in: RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.green.opacity(0.45), lineWidth: cardStrokeWidth))
+        .shadow(color: .black.opacity(0.6), radius: 10)
     }
 
     private var navigatingFloatingControls: some View {
@@ -1785,12 +2007,13 @@ struct WazeNavigationView: View {
         }
     }
 
-    private func topPaceNoteCard(_ note: PaceNote) -> some View {
+    private func topPaceNoteCard(_ note: PaceNote, distanceOverride: Double? = nil) -> some View {
         let accent = RallyTheme.color(for: note.severity)
-        let dist = Int((appState.distanceToUpcomingNote ?? 0.0).rounded())
+        let rawDist = distanceOverride ?? (appState.distanceToUpcomingNote ?? 0.0)
+        let dist = Int(max(0.0, rawDist).rounded())
         let displayPhrase: String = {
             if let spoken = appState.activeSpokenBanner,
-               appState.isNavigating,
+               appState.isDrivingSessionActive,
                abs(spoken.featureDistanceS - note.distanceStart) < 15.0 {
                 return cleanTrailingConnector(spoken.text)
             }
@@ -1853,7 +2076,7 @@ struct WazeNavigationView: View {
                 }
             }
 
-            ProgressView(value: min(1.0, max(0.0, 1.0 - (appState.distanceToUpcomingNote ?? 0.0) / 200.0)))
+            ProgressView(value: min(1.0, max(0.0, 1.0 - rawDist / 200.0)))
                 .tint(accent)
 
             if !note.modifiers.isEmpty || !note.blindFlags.isEmpty {
@@ -1886,6 +2109,80 @@ struct WazeNavigationView: View {
         .background(.black.opacity(0.90), in: RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(accent, lineWidth: 2))
         .shadow(color: .black.opacity(0.65), radius: 10)
+    }
+
+    // MARK: - WRC 3-Corner Visual Horizon Strip & Auto Wet/Cold Grip Advisor
+
+    private func wrcCornerSequenceStrip(notes: [PaceNote], referenceS: Double) -> some View {
+        HStack(spacing: 6) {
+            ForEach(Array(notes.prefix(3))) { note in
+                let col = RallyTheme.color(for: note.severity)
+                let distM = max(0, Int(((note.distanceStart - referenceS) / 10.0).rounded()) * 10)
+                let gradeText = note.severity == .hairpin ? "ÉP" : note.notationValue
+                HStack(spacing: 4) {
+                    Image(systemName: RallyTheme.arrowSystemName(direction: note.direction, severity: note.severity))
+                        .font(.system(size: 11, weight: .black))
+                        .foregroundStyle(col)
+                    Text(gradeText)
+                        .font(.system(size: 12, weight: .black, design: .rounded))
+                        .foregroundStyle(col)
+                    Text("• \(distM)m")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity)
+                .background(cardBgColor, in: Capsule())
+                .overlay(Capsule().stroke(col.opacity(0.65), lineWidth: 1.2))
+            }
+        }
+        .accessibilityIdentifier("wrcCornerSequenceStrip")
+    }
+
+    @ViewBuilder
+    private var weatherGripAdvisorBanner: some View {
+        if let rec = appState.recommendedWeatherGrip {
+            HStack(spacing: 8) {
+                Image(systemName: "drop.fill")
+                    .font(.caption.bold())
+                    .foregroundStyle(.cyan)
+                Text("Chaussée humide → \(rec.name)")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 4)
+                Button {
+                    appState.applyRecommendedWeatherGrip()
+                } label: {
+                    Text("Adapter")
+                        .font(.caption2.weight(.black))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(.cyan, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("applyWeatherGripButton")
+                Button {
+                    appState.dismissedWeatherGripBanner = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Ignorer")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(cardBgColor, in: Capsule())
+            .overlay(Capsule().stroke(Color.cyan.opacity(0.65), lineWidth: 1.2))
+            .accessibilityIdentifier("weatherGripAdvisorBanner")
+        }
     }
 
     private func turnByTurnGPSStrip(_ step: NavigationStep) -> some View {
@@ -1960,9 +2257,9 @@ struct WazeNavigationView: View {
             let lo = min(startIdx, endIdx)
             coords = samples[lo...endIdx].map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
         } else {
-            let step = max(1, samples.count / 750)
+            let step = max(1, samples.count / 2200)
             var sampled: [CLLocationCoordinate2D] = []
-            sampled.reserveCapacity(min(samples.count, 760))
+            sampled.reserveCapacity(min(samples.count, 2210))
             var idx = 0
             while idx < samples.count {
                 sampled.append(CLLocationCoordinate2D(latitude: samples[idx].latitude, longitude: samples[idx].longitude))
@@ -1996,14 +2293,74 @@ struct WazeNavigationView: View {
         return pkg.paceNotes.filter { $0.distanceEnd >= lo && $0.distanceStart <= hi }
     }
 
+    /// Trims corner overlay polylines strictly to the actual curved body of the turn using a
+    /// short-baseline (~12 m chord) local turning curvature computed directly on the unsmoothed
+    /// centerline so Whittaker tails never bleed colored paint onto straight lead-ins/lead-outs.
     private func cornerCoordinates(for note: PaceNote, in samples: [RoadSample]) -> [CLLocationCoordinate2D] {
         guard samples.count >= 2 else { return [] }
-        let rawStart = firstSampleIndex(atLeastS: note.distanceStart, in: samples)
-        let rawEnd = firstSampleIndex(atLeastS: note.distanceEnd, in: samples)
-        let lo = max(0, rawStart - 1)
-        let hi = min(samples.count - 1, max(rawStart, rawEnd) + 1)
-        guard lo < hi else { return [] }
-        return samples[lo...hi].map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+        let startIdx = min(samples.count - 1, firstSampleIndex(atLeastS: note.distanceStart, in: samples))
+        let endIdx = min(samples.count - 1, max(startIdx, firstSampleIndex(atLeastS: note.distanceEnd, in: samples)))
+        guard endIdx > startIdx else { return [] }
+
+        let apexIdx = min(endIdx, max(startIdx, firstSampleIndex(atLeastS: note.distanceApex, in: samples)))
+        let spanCount = endIdx - startIdx + 1
+        var metric = [Double](repeating: 0.0, count: spanCount)
+        var peakMetric = 0.0
+
+        for offset in 0..<spanCount {
+            let i = startIdx + offset
+            let loK = max(0, i - 3)
+            let hiK = min(samples.count - 1, i + 3)
+
+            let e1 = samples[i].east - samples[loK].east
+            let n1 = samples[i].north - samples[loK].north
+            let e2 = samples[hiK].east - samples[i].east
+            let n2 = samples[hiK].north - samples[i].north
+            let chordLen = hypot(e1, n1) + hypot(e2, n2)
+
+            let localKappa: Double
+            if chordLen >= 2.0 && hypot(e1, n1) >= 0.5 && hypot(e2, n2) >= 0.5 {
+                let a1 = atan2(n1, e1)
+                let a2 = atan2(n2, e2)
+                var dAngle = (a2 - a1).truncatingRemainder(dividingBy: 2.0 * .pi)
+                if dAngle > .pi { dAngle -= 2.0 * .pi }
+                if dAngle < -.pi { dAngle += 2.0 * .pi }
+                localKappa = abs(dAngle) / max(4.0, chordLen)
+            } else {
+                localKappa = abs(samples[i].curvature)
+            }
+
+            let val = max(localKappa, abs(samples[i].curvature) * 0.85)
+            metric[offset] = val
+            if val > peakMetric { peakMetric = val }
+        }
+
+        let thresh = max(0.0052, peakMetric * 0.34)
+        var trimLo = startIdx
+        var trimHi = endIdx
+        while trimLo < apexIdx && metric[trimLo - startIdx] < thresh {
+            trimLo += 1
+        }
+        while trimHi > apexIdx && metric[trimHi - startIdx] < thresh {
+            trimHi -= 1
+        }
+
+        // Guarantee a crisp minimum ±6 m visible arc around the apex for sharp hairpins
+        let apexS = samples[apexIdx].s
+        while trimLo > startIdx && (apexS - samples[trimLo].s) < 6.0 {
+            trimLo -= 1
+        }
+        while trimHi < endIdx && (samples[trimHi].s - apexS) < 6.0 {
+            trimHi += 1
+        }
+
+        guard trimLo < trimHi else {
+            let lo = max(startIdx, apexIdx - 1)
+            let hi = min(endIdx, apexIdx + 1)
+            guard lo < hi else { return [] }
+            return samples[lo...hi].map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+        }
+        return samples[trimLo...trimHi].map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
     }
 
     private func firstSampleIndex(atLeastS targetS: Double, in samples: [RoadSample]) -> Int {

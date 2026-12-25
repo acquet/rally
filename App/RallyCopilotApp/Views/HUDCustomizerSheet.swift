@@ -117,6 +117,7 @@ struct HUDCustomizerSheet: View {
                 // Module Toggles (13 options grouped cleanly)
                 Section("Affichage haut & alertes") {
                     Toggle("Météo / Temp / Pluie récente", isOn: $appState.hudConfig.showWeatherPill)
+                    Toggle("Séquence 3 virages (Horizon WRC)", isOn: $appState.hudConfig.showCornerSequenceStrip)
                     Toggle("Alertes zones radars", isOn: $appState.hudConfig.showRadarAlerts)
                     Toggle("Guidage GPS rue par rue", isOn: $appState.hudConfig.showTurnByTurnStrip)
                     Toggle("Bandeau « ENSUITE »", isOn: $appState.hudConfig.showEnsuiteStrip)

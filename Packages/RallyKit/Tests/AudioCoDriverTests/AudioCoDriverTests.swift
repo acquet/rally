@@ -128,4 +128,76 @@ final class AudioCoDriverTests: XCTestCase {
         guard history.count == 2 else { return }
         XCTAssertTrue(history[1].interrupted)
     }
+
+    func testSchedulerSuppressesPaceNotesCollidingWithTurnByTurnIntersection() async {
+        let sink = RecordingSpeechOutput()
+        let scheduler = CoDriverScheduler(config: .default, output: sink)
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+
+        let collidingNote = PaceNote(
+            distanceStart: 120, distanceApex: 132, distanceEnd: 145,
+            direction: .left, severity: .grade1, notationValue: "1",
+            minRadius: 15, effectiveRadius: 16, totalAngleDegrees: 90, arcLength: 25,
+            targetSpeedMPS: 10.0, entrySpeedMPS: 18.0, brakingLevel: .hardBrake,
+            spokenText: "Gauche 1, gros frein"
+        )
+        let turnStep = NavigationStep(
+            distanceS: 122.0,
+            maneuver: .turnLeft,
+            instructionText: "Tournez à gauche sur Avenue du Port",
+            lengthMeters: 200.0,
+            coordinate: origin
+        )
+        let pkg = EnrichedRoutePackage(
+            name: "Intersection Test",
+            origin: origin,
+            totalLengthMeters: 300.0,
+            vehicleProfileId: VehicleProfile.sportRoadCar.id,
+            gripProfileId: GripProfile.dryAsphalt.id,
+            samples: [],
+            paceNotes: [collidingNote],
+            hazards: [],
+            navigationSteps: [turnStep],
+            speedProfile: [],
+            sourceStatuses: []
+        )
+
+        await scheduler.loadRoute(pkg)
+        let t0 = Date(timeIntervalSince1970: 4_000_000)
+        // Approach the turn (distAhead = 52 m -> triggers action turn-by-turn instruction, NOT colliding Grade 1 call!)
+        let fired = await scheduler.tick(pose: VehiclePoseSnapshot(
+            coordinate: origin,
+            headingDegrees: 0,
+            speedMPS: 14.0,
+            matchedRouteDistanceS: 70.0,
+            timestamp: t0
+        ))
+        XCTAssertNotNil(fired)
+        XCTAssertTrue(fired?.text.contains("Tournez à gauche") == true, "Expected turn-by-turn instruction, got: \(fired?.text ?? "nil")")
+    }
+
+    func testPaceNoteChunkerAddsFlatOutOnCleanGrade6AndCapsModifiers() {
+        let flat6 = PaceNote(
+            distanceStart: 100, distanceApex: 130, distanceEnd: 160,
+            direction: .right, severity: .grade6, notationValue: "6",
+            minRadius: 170, effectiveRadius: 175, totalAngleDegrees: 25, arcLength: 60,
+            targetSpeedMPS: 36.0, entrySpeedMPS: 36.0, brakingLevel: .none
+        )
+        let crowded = PaceNote(
+            distanceStart: 300, distanceApex: 340, distanceEnd: 390,
+            direction: .left, severity: .grade3, notationValue: "3",
+            modifiers: [.tightens(to: .grade2), .lateApex, .overCrest, .veryLong, .dontCut],
+            distanceToNext: 240, connector: .distance(meters: 240),
+            minRadius: 40, effectiveRadius: 42, totalAngleDegrees: 80, arcLength: 90,
+            targetSpeedMPS: 16.0, entrySpeedMPS: 24.0, brakingLevel: .brake
+        )
+
+        let chunks = PaceNoteChunker.buildChunks(from: [flat6, crowded], config: .default)
+        XCTAssertEqual(chunks.count, 2)
+        XCTAssertTrue(chunks[0].fullText.contains("à fond"), "Clean Grade 6 should say 'à fond': \(chunks[0].fullText)")
+        XCTAssertTrue(chunks[1].fullText.contains("referme 2"), "Highest-priority modifier must stay: \(chunks[1].fullText)")
+        XCTAssertTrue(chunks[1].fullText.contains("tard"), "2nd highest-priority modifier must stay: \(chunks[1].fullText)")
+        XCTAssertFalse(chunks[1].fullText.contains("ne pas couper"), "Lower-priority 5th modifier should be capped out: \(chunks[1].fullText)")
+        XCTAssertFalse(chunks[1].fullText.contains("240 mètres"), "Trailing distances > 200 m should be suppressed: \(chunks[1].fullText)")
+    }
 }

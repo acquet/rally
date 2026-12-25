@@ -112,38 +112,51 @@ public struct PaceNotePipeline: Sendable {
             verticalCutoffMeters: config.verticalCutoffMeters
         )
 
-        // Build RoadSample array with exact back-projected WGS84 coordinates snapped monotonically
-        // onto the unsmoothed input centerline so map polylines hug the real road even on tight hairpins
-        // while keeping curvature, slope, and heading from the smoothed geometric profile.
+        // Build RoadSample array preserving 100% of unsmoothed input centerline vertices
+        // (zero skipped hairpin apex points, exact true road coordinates & curvilinear s) while
+        // projecting monotonically onto the smoothed centerline to sample unbiased curvature,
+        // slope, vertical curvature, and heading.
+        let originAlt = projection.origin.altitude ?? 0.0
         var roadSamples: [RoadSample] = []
-        roadSamples.reserveCapacity(smoothed.count)
+        roadSamples.reserveCapacity(resampled.count)
         var lastMatchedSeg = 0
-        for pt in smoothed {
-            let (projE, projN, matchedSeg) = Self.projectMonotonicOntoTrack(
-                east: pt.east,
-                north: pt.north,
-                resampled: resampled,
+        for i in 0..<resampled.count {
+            let raw = resampled[i]
+            let prev = resampled[max(0, i - 1)]
+            let next = resampled[min(resampled.count - 1, i + 1)]
+            let dE = next.east - prev.east
+            let dN = next.north - prev.north
+            let rawHeading: Double? = hypot(dE, dN) >= 0.05
+                ? GeoMath.compassHeadingDegrees(eastDelta: dE, northDelta: dN)
+                : nil
+
+            let match = Self.projectSampleOntoSmoothed(
+                east: raw.east,
+                north: raw.north,
+                headingDegrees: rawHeading,
+                smoothed: smoothed,
                 startSeg: lastMatchedSeg,
-                window: 35
+                window: 10
             )
-            lastMatchedSeg = matchedSeg
-            let geo = projection.toGeodetic(ENUCoordinate(east: projE, north: projN, up: pt.up - (projection.origin.altitude ?? 0.0)))
+            lastMatchedSeg = match.matchedSeg
+
+            let geo = projection.toGeodetic(ENUCoordinate(east: raw.east, north: raw.north, up: match.up - originAlt))
             roadSamples.append(RoadSample(
-                s: pt.s,
+                s: raw.s,
                 latitude: geo.latitude,
                 longitude: geo.longitude,
-                east: projE,
-                north: projN,
-                elevation: pt.up,
-                rawElevation: pt.rawUp,
-                slope: pt.slope,
-                verticalCurvature: pt.verticalCurvature,
-                crossSlope: pt.crossSlope,
-                curvature: pt.curvature,
-                curvatureRate: pt.curvatureRate,
-                headingDegrees: pt.headingDegrees,
-                surface: pt.surface,
-                widthMeters: pt.widthMeters
+                east: raw.east,
+                north: raw.north,
+                elevation: match.up,
+                rawElevation: raw.rawUp,
+                slope: match.slope,
+                verticalCurvature: match.verticalCurvature,
+                crossSlope: raw.crossSlope,
+                curvature: match.curvature,
+                curvatureRate: match.curvatureRate,
+                headingDegrees: rawHeading ?? match.headingDegrees,
+                surface: raw.surface,
+                widthMeters: raw.widthMeters
             ))
         }
 
@@ -217,49 +230,112 @@ public struct PaceNotePipeline: Sendable {
         return package
     }
 
-    /// Monotonically projects a smoothed point orthogonally onto a local window of the unsmoothed
-    /// resampled polyline so tight hairpins never jump backwards and rendered paths hug the real road.
-    private static func projectMonotonicOntoTrack(
+    /// Monotonically projects a raw centerline sample orthogonally onto a tight local window of
+    /// the smoothed polyline using Euclidean distance + heading alignment + gentle forward bias so
+    /// switchbacks/hairpins never jump across legs, then interpolates geometric attributes cleanly.
+    private static func projectSampleOntoSmoothed(
         east: Double,
         north: Double,
-        resampled: [ENUTrackSample],
+        headingDegrees: Double?,
+        smoothed: [SmoothedGeometryPoint],
         startSeg: Int,
         window: Int
-    ) -> (east: Double, north: Double, matchedSeg: Int) {
-        let count = resampled.count
-        guard count >= 2 else {
-            return (east, north, 0)
+    ) -> (
+        up: Double,
+        slope: Double,
+        verticalCurvature: Double,
+        curvature: Double,
+        curvatureRate: Double,
+        headingDegrees: Double,
+        matchedSeg: Int
+    ) {
+        guard smoothed.count >= 2 else {
+            let p = smoothed.first
+            return (
+                up: p?.up ?? 0.0,
+                slope: p?.slope ?? 0.0,
+                verticalCurvature: p?.verticalCurvature ?? 0.0,
+                curvature: p?.curvature ?? 0.0,
+                curvatureRate: p?.curvatureRate ?? 0.0,
+                headingDegrees: p?.headingDegrees ?? (headingDegrees ?? 0.0),
+                matchedSeg: 0
+            )
         }
-        let maxSeg = count - 2
+        let maxSeg = smoothed.count - 2
         let lo = max(0, min(startSeg, maxSeg))
-        let hi = min(maxSeg, lo + max(1, window))
 
-        var bestDistSq = Double.greatestFiniteMagnitude
-        var bestE = east
-        var bestN = north
-        var bestSeg = lo
+        func search(upperBound: Int) -> (seg: Int, t: Double, dist: Double, score: Double) {
+            var bestSeg = lo
+            var bestT = 0.0
+            var bestDist = Double.greatestFiniteMagnitude
+            var bestScore = Double.greatestFiniteMagnitude
 
-        for seg in lo...hi {
-            let a = resampled[seg]
-            let b = resampled[seg + 1]
-            let vx = b.east - a.east
-            let vy = b.north - a.north
-            let lenSq = vx * vx + vy * vy
-            let t = lenSq > 1e-12
-                ? max(0.0, min(1.0, ((east - a.east) * vx + (north - a.north) * vy) / lenSq))
-                : 0.0
-            let pe = a.east + t * vx
-            let pn = a.north + t * vy
-            let de = east - pe
-            let dn = north - pn
-            let dSq = de * de + dn * dn
-            if dSq < bestDistSq {
-                bestDistSq = dSq
-                bestE = pe
-                bestN = pn
-                bestSeg = seg
+            for seg in lo...upperBound {
+                let a = smoothed[seg]
+                let b = smoothed[seg + 1]
+                let vx = b.east - a.east
+                let vy = b.north - a.north
+                let lenSq = vx * vx + vy * vy
+                let t = lenSq > 1e-12
+                    ? max(0.0, min(1.0, ((east - a.east) * vx + (north - a.north) * vy) / lenSq))
+                    : 0.0
+                let pe = a.east + t * vx
+                let pn = a.north + t * vy
+                let d = hypot(east - pe, north - pn)
+
+                let hPenalty: Double
+                if let rawH = headingDegrees, lenSq > 1e-6 {
+                    let segH = GeoMath.compassHeadingDegrees(eastDelta: vx, northDelta: vy)
+                    hPenalty = angularDiffDegrees(rawH, segH) * 0.15
+                } else {
+                    hPenalty = 0.0
+                }
+                let score = d + hPenalty + Double(seg - lo) * 0.02
+                if score < bestScore {
+                    bestScore = score
+                    bestDist = d
+                    bestSeg = seg
+                    bestT = t
+                }
+            }
+            return (bestSeg, bestT, bestDist, bestScore)
+        }
+
+        let primaryHi = min(maxSeg, lo + max(1, window))
+        var best = search(upperBound: primaryHi)
+        let fallbackHi = min(maxSeg, lo + 24)
+        if best.dist > 18.0 && fallbackHi > primaryHi {
+            let expanded = search(upperBound: fallbackHi)
+            if expanded.score < best.score {
+                best = expanded
             }
         }
-        return (bestE, bestN, bestSeg)
+
+        let a = smoothed[best.seg]
+        let b = smoothed[best.seg + 1]
+        let t = best.t
+
+        var dHdg = (b.headingDegrees - a.headingDegrees).truncatingRemainder(dividingBy: 360.0)
+        if dHdg > 180.0 { dHdg -= 360.0 }
+        if dHdg < -180.0 { dHdg += 360.0 }
+        var interpHdg = (a.headingDegrees + t * dHdg).truncatingRemainder(dividingBy: 360.0)
+        if interpHdg < 0.0 { interpHdg += 360.0 }
+
+        return (
+            up: a.up + t * (b.up - a.up),
+            slope: a.slope + t * (b.slope - a.slope),
+            verticalCurvature: a.verticalCurvature + t * (b.verticalCurvature - a.verticalCurvature),
+            curvature: a.curvature + t * (b.curvature - a.curvature),
+            curvatureRate: a.curvatureRate + t * (b.curvatureRate - a.curvatureRate),
+            headingDegrees: interpHdg,
+            matchedSeg: best.seg
+        )
+    }
+
+    private static func angularDiffDegrees(_ a: Double, _ b: Double) -> Double {
+        var d = (a - b).truncatingRemainder(dividingBy: 360.0)
+        if d > 180.0 { d -= 360.0 }
+        if d < -180.0 { d += 360.0 }
+        return abs(d)
     }
 }

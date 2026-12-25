@@ -11,19 +11,23 @@ public struct RouteMatchResult: Hashable, Sendable {
     public var isOffRoute: Bool
     /// Sub-meter continuously interpolated point snapped onto the route polyline segment.
     public var snappedCoordinate: GeoCoordinate?
+    /// Absolute heading mismatch (degrees in 0...180) between vehicle heading and matched route tangent.
+    public var routeHeadingAlignmentDegrees: Double
 
     public init(
         matchedS: Double,
         lateralOffsetMeters: Double,
         routeHeadingDegrees: Double,
         isOffRoute: Bool,
-        snappedCoordinate: GeoCoordinate? = nil
+        snappedCoordinate: GeoCoordinate? = nil,
+        routeHeadingAlignmentDegrees: Double = 0.0
     ) {
         self.matchedS = matchedS
         self.lateralOffsetMeters = lateralOffsetMeters
         self.routeHeadingDegrees = routeHeadingDegrees
         self.isOffRoute = isOffRoute
         self.snappedCoordinate = snappedCoordinate
+        self.routeHeadingAlignmentDegrees = routeHeadingAlignmentDegrees
     }
 }
 
@@ -35,7 +39,7 @@ public struct RouteMapMatcher: Sendable {
     private var lastTimestamp: Date?
     public var offRouteThresholdMeters: Double
 
-    public init(offRouteThresholdMeters: Double = 45.0) {
+    public init(offRouteThresholdMeters: Double = 55.0) {
         self.offRouteThresholdMeters = offRouteThresholdMeters
     }
 
@@ -155,7 +159,9 @@ public struct RouteMapMatcher: Sendable {
             }
         }
 
-        let offRoute = finalLateral > offRouteThresholdMeters
+        let effectiveOffRoute = min(75.0, max(offRouteThresholdMeters, pose.positionStdDevMeters * 2.5 + 24.0))
+        let offRoute = finalLateral > effectiveOffRoute
+        let headingAlignment = angularDiffDegrees(pose.headingDegrees, finalHeading)
         if !offRoute {
             lastMatchedS = finalS
             lastTimestamp = pose.timestamp
@@ -166,8 +172,16 @@ public struct RouteMapMatcher: Sendable {
             lateralOffsetMeters: finalLateral,
             routeHeadingDegrees: finalHeading,
             isOffRoute: offRoute,
-            snappedCoordinate: snappedCoord
+            snappedCoordinate: snappedCoord,
+            routeHeadingAlignmentDegrees: headingAlignment
         )
+    }
+
+    private func angularDiffDegrees(_ a: Double, _ b: Double) -> Double {
+        var d = (a - b).truncatingRemainder(dividingBy: 360.0)
+        if d > 180.0 { d -= 360.0 }
+        if d < -180.0 { d += 360.0 }
+        return abs(d)
     }
 }
 
@@ -198,6 +212,7 @@ public struct RoadGraphEdge: Codable, Hashable, Sendable, Identifiable {
     public var isOneWay: Bool
     public var isRoundabout: Bool
     public var surface: SurfaceType
+    public var maxSpeedKmh: Int?
 
     public init(
         id: String,
@@ -209,7 +224,8 @@ public struct RoadGraphEdge: Codable, Hashable, Sendable, Identifiable {
         name: String? = nil,
         isOneWay: Bool = false,
         isRoundabout: Bool = false,
-        surface: SurfaceType = .asphalt
+        surface: SurfaceType = .asphalt,
+        maxSpeedKmh: Int? = nil
     ) {
         self.id = id
         self.startNodeId = startNodeId
@@ -221,6 +237,7 @@ public struct RoadGraphEdge: Codable, Hashable, Sendable, Identifiable {
         self.isOneWay = isOneWay
         self.isRoundabout = isRoundabout
         self.surface = surface
+        self.maxSpeedKmh = maxSpeedKmh
     }
 }
 
@@ -247,6 +264,40 @@ public struct LocalRoadGraph: Codable, Hashable, Sendable {
     }
 }
 
+public struct RoadSnapResult: Hashable, Sendable {
+    public var edgeId: String
+    public var snappedCoordinate: GeoCoordinate
+    public var snappedHeadingDegrees: Double
+    public var lateralOffsetMeters: Double
+    public var roadName: String?
+    public var roadRef: String?
+    public var roadClass: RoadClass
+    public var maxSpeedKmh: Int?
+    public var isParkingOrService: Bool
+
+    public init(
+        edgeId: String,
+        snappedCoordinate: GeoCoordinate,
+        snappedHeadingDegrees: Double,
+        lateralOffsetMeters: Double,
+        roadName: String?,
+        roadRef: String?,
+        roadClass: RoadClass,
+        maxSpeedKmh: Int?,
+        isParkingOrService: Bool
+    ) {
+        self.edgeId = edgeId
+        self.snappedCoordinate = snappedCoordinate
+        self.snappedHeadingDegrees = snappedHeadingDegrees
+        self.lateralOffsetMeters = lateralOffsetMeters
+        self.roadName = roadName
+        self.roadRef = roadRef
+        self.roadClass = roadClass
+        self.maxSpeedKmh = maxSpeedKmh
+        self.isParkingOrService = isParkingOrService
+    }
+}
+
 public struct FreeRideHorizon: Hashable, Sendable {
     public var predictedEdgeIds: [String]
     public var predictedHorizonMeters: Double
@@ -255,6 +306,13 @@ public struct FreeRideHorizon: Hashable, Sendable {
     public var isPausedOnParkingOrOffRoad: Bool
     public var paceNotes: [PaceNote]
     public var triggeredCustomCalls: [TriggeredCustomCall]
+    public var horizonSamples: [RoadSample]
+    public var snappedCoordinate: GeoCoordinate?
+    public var snappedHeadingDegrees: Double?
+    public var lateralOffsetMeters: Double?
+    public var currentRoadName: String?
+    public var currentRoadRef: String?
+    public var currentSpeedLimitKmh: Int?
 
     public init(
         predictedEdgeIds: [String],
@@ -263,7 +321,14 @@ public struct FreeRideHorizon: Hashable, Sendable {
         upcomingRoundaboutDistanceMeters: Double?,
         isPausedOnParkingOrOffRoad: Bool,
         paceNotes: [PaceNote],
-        triggeredCustomCalls: [TriggeredCustomCall]
+        triggeredCustomCalls: [TriggeredCustomCall],
+        horizonSamples: [RoadSample] = [],
+        snappedCoordinate: GeoCoordinate? = nil,
+        snappedHeadingDegrees: Double? = nil,
+        lateralOffsetMeters: Double? = nil,
+        currentRoadName: String? = nil,
+        currentRoadRef: String? = nil,
+        currentSpeedLimitKmh: Int? = nil
     ) {
         self.predictedEdgeIds = predictedEdgeIds
         self.predictedHorizonMeters = predictedHorizonMeters
@@ -272,6 +337,13 @@ public struct FreeRideHorizon: Hashable, Sendable {
         self.isPausedOnParkingOrOffRoad = isPausedOnParkingOrOffRoad
         self.paceNotes = paceNotes
         self.triggeredCustomCalls = triggeredCustomCalls
+        self.horizonSamples = horizonSamples
+        self.snappedCoordinate = snappedCoordinate
+        self.snappedHeadingDegrees = snappedHeadingDegrees
+        self.lateralOffsetMeters = lateralOffsetMeters
+        self.currentRoadName = currentRoadName
+        self.currentRoadRef = currentRoadRef
+        self.currentSpeedLimitKmh = currentSpeedLimitKmh
     }
 }
 
@@ -302,6 +374,37 @@ public struct FreeRideEngine: Sendable {
         self.waypointEngine = CustomCallTriggerEngine(audioOutputLatencySeconds: audioLatencySeconds)
     }
 
+    /// Waze-style logical snap-to-road onto the local OSM road graph using exact orthogonal segment
+    /// projection, heading alignment, continuity bonus, and road-class preference.
+    public func snapToRoad(
+        pose: FusedVehicleState,
+        graph: LocalRoadGraph,
+        preferredEdgeId: String? = nil,
+        maxSnapMeters: Double? = nil
+    ) -> RoadSnapResult? {
+        let limit = maxSnapMeters ?? min(50.0, max(35.0, pose.positionStdDevMeters * 2.2 + 18.0))
+        guard let matched = bestEdgeProjection(
+            pose: pose,
+            graph: graph,
+            preferredEdgeId: preferredEdgeId,
+            maxDistanceMeters: limit,
+            preferMainRoadClass: true
+        ) else {
+            return nil
+        }
+        return RoadSnapResult(
+            edgeId: matched.edge.id,
+            snappedCoordinate: matched.snappedCoordinate,
+            snappedHeadingDegrees: matched.snappedHeadingDegrees,
+            lateralOffsetMeters: matched.lateralOffsetMeters,
+            roadName: matched.edge.name,
+            roadRef: matched.edge.refCode,
+            roadClass: matched.edge.roadClass,
+            maxSpeedKmh: matched.edge.maxSpeedKmh,
+            isParkingOrService: matched.edge.roadClass == .serviceOrParking
+        )
+    }
+
     /// Evaluates the current fused vehicle pose against the sliding `LocalRoadGraph` and global custom waypoints.
     public mutating func update(
         pose: FusedVehicleState,
@@ -318,8 +421,15 @@ public struct FreeRideEngine: Sendable {
         )
         let firedWaypoints = waypointEngine.evaluate(pose: poseSnap, waypoints: globalWaypoints)
 
-        // 2. Match vehicle onto nearest edge in the sliding graph
-        guard let matched = matchCurrentEdge(pose: pose, graph: graph) else {
+        // 2. Match vehicle onto nearest edge in the sliding graph via exact orthogonal projection
+        let snapLimit = min(50.0, max(38.0, pose.positionStdDevMeters * 2.2 + 18.0))
+        guard let matched = bestEdgeProjection(
+            pose: pose,
+            graph: graph,
+            preferredEdgeId: nil,
+            maxDistanceMeters: snapLimit,
+            preferMainRoadClass: true
+        ) else {
             return FreeRideHorizon(
                 predictedEdgeIds: [],
                 predictedHorizonMeters: 0.0,
@@ -339,24 +449,35 @@ public struct FreeRideEngine: Sendable {
                 upcomingRoundaboutDistanceMeters: nil,
                 isPausedOnParkingOrOffRoad: true,
                 paceNotes: [],
-                triggeredCustomCalls: firedWaypoints
+                triggeredCustomCalls: firedWaypoints,
+                snappedCoordinate: matched.snappedCoordinate,
+                snappedHeadingDegrees: matched.snappedHeadingDegrees,
+                lateralOffsetMeters: matched.lateralOffsetMeters,
+                currentRoadName: matched.edge.name,
+                currentRoadRef: matched.edge.refCode,
+                currentSpeedLimitKmh: matched.edge.maxSpeedKmh
             )
         }
 
         // 3. Walk Most Probable Path (MPP) forward up to `horizonMeters`
-        var pathPoints: [RawTrackPoint] = []
+        var pathPoints: [RawTrackPoint] = [
+            RawTrackPoint(coordinate: matched.snappedCoordinate, surface: matched.edge.surface),
+        ]
         var visitedEdgeIds: [String] = [matched.edge.id]
         var totalDist = 0.0
         var ambiguousFork = false
         var roundaboutDist: Double?
 
         let startCoords = matched.reversed ? Array(matched.edge.coordinates.reversed()) : matched.edge.coordinates
-        let startIdx = min(matched.nearestVertexIndex, max(0, startCoords.count - 1))
-        for i in startIdx..<startCoords.count {
+        let nextIdx = min(max(0, matched.nextVertexIndex), max(0, startCoords.count - 1))
+        for i in nextIdx..<startCoords.count {
+            let pt = startCoords[i]
             if let prev = pathPoints.last {
-                totalDist += GeoMath.haversineDistance(from: prev.coordinate, to: startCoords[i])
+                let d = GeoMath.haversineDistance(from: prev.coordinate, to: pt)
+                if d < 0.2 { continue }
+                totalDist += d
             }
-            pathPoints.append(RawTrackPoint(coordinate: startCoords[i], surface: matched.edge.surface))
+            pathPoints.append(RawTrackPoint(coordinate: pt, surface: matched.edge.surface))
         }
 
         var currentEdge = matched.edge
@@ -427,7 +548,13 @@ public struct FreeRideEngine: Sendable {
                 upcomingRoundaboutDistanceMeters: roundaboutDist,
                 isPausedOnParkingOrOffRoad: false,
                 paceNotes: [],
-                triggeredCustomCalls: firedWaypoints
+                triggeredCustomCalls: firedWaypoints,
+                snappedCoordinate: matched.snappedCoordinate,
+                snappedHeadingDegrees: matched.snappedHeadingDegrees,
+                lateralOffsetMeters: matched.lateralOffsetMeters,
+                currentRoadName: matched.edge.name,
+                currentRoadRef: matched.edge.refCode,
+                currentSpeedLimitKmh: matched.edge.maxSpeedKmh
             )
         }
 
@@ -447,57 +574,110 @@ public struct FreeRideEngine: Sendable {
             upcomingRoundaboutDistanceMeters: roundaboutDist,
             isPausedOnParkingOrOffRoad: false,
             paceNotes: pkg.paceNotes,
-            triggeredCustomCalls: firedWaypoints
+            triggeredCustomCalls: firedWaypoints,
+            horizonSamples: pkg.samples,
+            snappedCoordinate: matched.snappedCoordinate,
+            snappedHeadingDegrees: matched.snappedHeadingDegrees,
+            lateralOffsetMeters: matched.lateralOffsetMeters,
+            currentRoadName: matched.edge.name,
+            currentRoadRef: matched.edge.refCode,
+            currentSpeedLimitKmh: matched.edge.maxSpeedKmh
         )
     }
 
     // MARK: - Private Graph Matching Helpers
 
-    private func matchCurrentEdge(
+    private struct EdgeProjectionMatch {
+        let edge: RoadGraphEdge
+        let reversed: Bool
+        let nextVertexIndex: Int
+        let snappedCoordinate: GeoCoordinate
+        let snappedHeadingDegrees: Double
+        let lateralOffsetMeters: Double
+    }
+
+    private func bestEdgeProjection(
         pose: FusedVehicleState,
-        graph: LocalRoadGraph
-    ) -> (edge: RoadGraphEdge, reversed: Bool, nearestVertexIndex: Int)? {
+        graph: LocalRoadGraph,
+        preferredEdgeId: String?,
+        maxDistanceMeters: Double,
+        preferMainRoadClass: Bool
+    ) -> EdgeProjectionMatch? {
         guard !graph.edges.isEmpty else { return nil }
         let proj = LocalENUProjection(origin: pose.coordinate)
+        let originAlt = pose.coordinate.altitude ?? 0.0
 
-        var bestEdge: RoadGraphEdge?
-        var bestReversed = false
-        var bestVertex = 0
+        var bestMatch: EdgeProjectionMatch?
         var bestCost = Double.greatestFiniteMagnitude
 
         for edge in graph.edges where edge.coordinates.count >= 2 {
+            let n = edge.coordinates.count
             let enuPts = edge.coordinates.map { proj.toENU($0) }
-            for i in 0..<(enuPts.count - 1) {
-                let d = hypot(enuPts[i].east, enuPts[i].north)
-                guard d <= 45.0 else { continue }
-                let segHdg = GeoMath.compassHeadingDegrees(
-                    eastDelta: enuPts[i + 1].east - enuPts[i].east,
-                    northDelta: enuPts[i + 1].north - enuPts[i].north
-                )
-                let diffFwd = angularDiffDegrees(pose.headingDegrees, segHdg)
-                let diffRev = angularDiffDegrees(pose.headingDegrees, (segHdg + 180.0).truncatingRemainder(dividingBy: 360.0))
+            let continuityBonus = (edge.id == preferredEdgeId) ? 8.0 : 0.0
+            let roadClassBonus = preferMainRoadClass ? Double(edge.roadClass.rawValue) * 1.2 : 0.0
 
-                let costFwd = d + diffFwd * 0.35
-                if costFwd < bestCost {
-                    bestCost = costFwd
-                    bestEdge = edge
-                    bestReversed = false
-                    bestVertex = i
+            for i in 0..<(n - 1) {
+                let a = enuPts[i]
+                let b = enuPts[i + 1]
+                let vx = b.east - a.east
+                let vy = b.north - a.north
+                let lenSq = vx * vx + vy * vy
+                guard lenSq > 1e-6 else { continue }
+
+                let t = max(0.0, min(1.0, (-a.east * vx + -a.north * vy) / lenSq))
+                let pe = a.east + t * vx
+                let pn = a.north + t * vy
+                let d = hypot(pe, pn)
+                guard d <= maxDistanceMeters else { continue }
+
+                let parkingPenalty = (edge.roadClass == .serviceOrParking && d >= 12.0) ? 12.0 : 0.0
+                let segHdgFwd = GeoMath.compassHeadingDegrees(eastDelta: vx, northDelta: vy)
+                let segHdgRev = (segHdgFwd + 180.0).truncatingRemainder(dividingBy: 360.0)
+                let diffFwd = angularDiffDegrees(pose.headingDegrees, segHdgFwd)
+                let diffRev = angularDiffDegrees(pose.headingDegrees, segHdgRev)
+
+                let snappedGeo = proj.toGeodetic(ENUCoordinate(east: pe, north: pn, up: originAlt - originAlt))
+                let geoWithAlt = GeoCoordinate(
+                    latitude: snappedGeo.latitude,
+                    longitude: snappedGeo.longitude,
+                    altitude: pose.coordinate.altitude ?? edge.coordinates[i].altitude
+                )
+
+                if !(pose.speedMPS >= 2.2 && diffFwd > 85.0 && d >= 10.0) {
+                    let hPen = pose.speedMPS >= 2.2 ? diffFwd * 0.30 : diffFwd * 0.08
+                    let costFwd = d + hPen + parkingPenalty - continuityBonus - roadClassBonus
+                    if costFwd < bestCost {
+                        bestCost = costFwd
+                        bestMatch = EdgeProjectionMatch(
+                            edge: edge,
+                            reversed: false,
+                            nextVertexIndex: i + 1,
+                            snappedCoordinate: geoWithAlt,
+                            snappedHeadingDegrees: segHdgFwd,
+                            lateralOffsetMeters: d
+                        )
+                    }
                 }
-                if !edge.isOneWay {
-                    let costRev = d + diffRev * 0.35
+
+                if !edge.isOneWay && !(pose.speedMPS >= 2.2 && diffRev > 85.0 && d >= 10.0) {
+                    let hPen = pose.speedMPS >= 2.2 ? diffRev * 0.30 : diffRev * 0.08
+                    let costRev = d + hPen + parkingPenalty - continuityBonus - roadClassBonus
                     if costRev < bestCost {
                         bestCost = costRev
-                        bestEdge = edge
-                        bestReversed = true
-                        bestVertex = (enuPts.count - 1) - i
+                        bestMatch = EdgeProjectionMatch(
+                            edge: edge,
+                            reversed: true,
+                            nextVertexIndex: (n - 1) - i,
+                            snappedCoordinate: geoWithAlt,
+                            snappedHeadingDegrees: segHdgRev,
+                            lateralOffsetMeters: d
+                        )
                     }
                 }
             }
         }
 
-        guard let edge = bestEdge else { return nil }
-        return (edge, bestReversed, bestVertex)
+        return bestMatch
     }
 
     private func headingAtStart(of coords: [GeoCoordinate]) -> Double {

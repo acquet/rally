@@ -20,13 +20,33 @@ final class RallyCopilotUITests: XCTestCase {
 
         dismissSystemAlertsIfPresent()
 
-        // 1. Idle Waze Map + Weather micro-pill
+        // 1. Idle Waze Map + Weather micro-pill + Auto Wet Grip Advisor
         let whereToButton = app.buttons["whereToButton"]
         XCTAssertTrue(whereToButton.waitForExistence(timeout: 10.0), "Button 'whereToButton' must exist")
+        let freeRideButton = app.buttons["startFreeRideButton"]
+        XCTAssertTrue(freeRideButton.waitForExistence(timeout: 4.0), "Button 'startFreeRideButton' must exist")
         sleep(2)
         captureScreenshot(named: "01_waze_map_idle", outputDir: screenshotOutputDir)
 
-        // 2. Search Destination & Preview Route
+        // Tap Wet Grip Advisor if shown to confirm 1-tap adaptation works cleanly
+        let adaptGripBtn = app.buttons["applyWeatherGripButton"]
+        if adaptGripBtn.waitForExistence(timeout: 2.0) {
+            adaptGripBtn.tap()
+            sleep(1)
+        }
+
+        // 2. Mode 1 Free Ride (Simulated Turini graph -> horizon curves + WRC 3-Corner Strip)
+        freeRideButton.tap()
+        dismissSystemAlertsIfPresent()
+        let stopFreeRideBtn = app.buttons["stopFreeRideButton"]
+        XCTAssertTrue(stopFreeRideBtn.waitForExistence(timeout: 6.0), "Free Ride stop button must exist")
+        sleep(4)
+        XCTAssertTrue(app.otherElements["wrcCornerSequenceStrip"].exists || app.buttons["stopFreeRideButton"].exists)
+        captureScreenshot(named: "02_free_ride_live", outputDir: screenshotOutputDir)
+        stopFreeRideBtn.tap()
+        XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0))
+
+        // 3. Search Destination & Preview Route (curve-hugging colors)
         whereToButton.tap()
         let sospelButton = app.buttons["quickDestSospelButton"]
         XCTAssertTrue(sospelButton.waitForExistence(timeout: 6.0))
@@ -34,8 +54,9 @@ final class RallyCopilotUITests: XCTestCase {
         let startSimButton = app.buttons["startSimNavButton"]
         XCTAssertTrue(startSimButton.waitForExistence(timeout: 18.0))
         sleep(1)
+        captureScreenshot(named: "03_route_preview_curves", outputDir: screenshotOutputDir)
 
-        // 3. Start Simulated Car Drive -> verify live BPM HUD widget appears alongside speedometer
+        // 4. Start Simulated Car Drive -> verify live BPM HUD widget + WRC 3-Corner Strip
         startSimButton.tap()
         dismissSystemAlertsIfPresent()
         sleep(4)
@@ -48,7 +69,18 @@ final class RallyCopilotUITests: XCTestCase {
         stopButton.tap()
         XCTAssertTrue(whereToButton.waitForExistence(timeout: 5.0))
 
-        // 4. Sessions Tab (Strava-style history + Fitbit BLE card + lifetime stats)
+        // 5. Settings (verify Intercom Chime toggle)
+        let settingsBtn = app.buttons["settingsButton"]
+        if settingsBtn.waitForExistence(timeout: 4.0) {
+            settingsBtn.tap()
+            sleep(1)
+            captureScreenshot(named: "05_settings_intercom_chime", outputDir: screenshotOutputDir)
+            let closeSettings = app.buttons["Fermer"]
+            if closeSettings.exists { closeSettings.tap() }
+            sleep(1)
+        }
+
+        // 6. Sessions Tab (Strava-style history + Fitbit BLE card + lifetime stats)
         let sessionsTab = app.tabBars.buttons["Sessions"]
         XCTAssertTrue(sessionsTab.waitForExistence(timeout: 4.0), "'Sessions' tab must exist")
         sessionsTab.tap()

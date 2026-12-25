@@ -22,6 +22,7 @@ public enum NavigationPhase: Equatable, Sendable {
     case pickingOnMap
     case previewingRoute
     case navigating
+    case freeRide
 }
 
 @MainActor
@@ -47,13 +48,24 @@ public final class RallyAppState {
     private let sessionStore = NavigationSessionStore()
     private let sessionsStore = SessionsStore()
     private let roadContextService = RoadContextService()
+    private let localRoadGraphService = LocalRoadGraphService()
     private let userAlertsStore = UserAlertsStore()
     private let savedRoutesStore = SavedRoutesStore()
     private let segmentsStore = SegmentsStore()
 
     private let scheduler: CoDriverScheduler
     private var routeMatcher = RouteMapMatcher()
+    private var freeRideEngine = FreeRideEngine(horizonMeters: 750.0)
+    private var localRoadGraph = LocalRoadGraph()
+    private var lastSnappedEdgeId: String?
+    private var lastGraphFetchCoord: GeoCoordinate?
+    private var lastGraphFetchDate: Date = .distantPast
+    private var lastFreeRideEvalDate: Date = .distantPast
+    private var lastRerouteDate: Date = .distantPast
+    private var spokenFreeRideCorners: [(coord: GeoCoordinate, direction: TurnDirection, spokenAt: Date)] = []
     private var dryRunTask: Task<Void, Never>?
+    private var freeRideSimTask: Task<Void, Never>?
+    private var roadGraphFetchTask: Task<Void, Never>?
     private var roadContextTask: Task<Void, Never>?
     private var trafficTask: Task<Void, Never>?
     private var weatherTask: Task<Void, Never>?
@@ -218,9 +230,46 @@ public final class RallyAppState {
     public var upcomingPaceNote: PaceNote?
     public var distanceToUpcomingNote: Double?
     public var nextPaceNotePreview: PaceNote?
+    public var upcomingPaceNotesSequence: [PaceNote] = []
     public var upcomingNavigationStep: NavigationStep?
     public var distanceToUpcomingNavStep: Double?
     public var activeSpokenBanner: SpokenAnnouncement?
+
+    // MARK: - Mode 1 Free Ride State (No Destination Main-Road Rally Calls)
+    public var freeRideHorizonSamples: [RoadSample] = []
+    public var freeRidePaceNotes: [PaceNote] = []
+    public var freeRideRoadLabel: String = "Recherche de la route..."
+    public var freeRideHorizonMeters: Double = 0.0
+    public var isFreeRideAmbiguousFork: Bool = false
+    public var isFreeRideOffRoadPaused: Bool = false
+    public var upcomingFreeRideRoundaboutMeters: Double?
+    public var currentRoadDisplayName: String?
+
+    // MARK: - Auto Wet/Cold Grip Advisor
+    public var dismissedWeatherGripBanner: Bool = false
+
+    public var recommendedWeatherGrip: GripProfile? {
+        guard !dismissedWeatherGripBanner,
+              selectedGrip == .dryAsphalt,
+              let w = liveWeather else { return nil }
+        if w.isRainingNow || w.temperatureC <= 3.0 {
+            return .wetColdAsphalt
+        }
+        if w.recentRain6hMM >= 0.2 || (w.humidityPercent >= 88 && w.temperatureC <= 7.0) {
+            return .dampAsphalt
+        }
+        return nil
+    }
+
+    public func applyRecommendedWeatherGrip() {
+        guard let rec = recommendedWeatherGrip else { return }
+        selectedGrip = rec
+        freeRideEngine.grip = rec
+        dismissedWeatherGripBanner = true
+        Task { [weak self] in
+            await self?.recompileActivePackageWithCurrentSettings()
+        }
+    }
 
     public let isUITestMode: Bool
 
@@ -236,6 +285,10 @@ public final class RallyAppState {
 
     public var isNavigating: Bool {
         navigationPhase == .navigating
+    }
+
+    public var isDrivingSessionActive: Bool {
+        navigationPhase == .navigating || navigationPhase == .freeRide
     }
 
     public var currentSpeedKmh: Int {
@@ -366,13 +419,15 @@ public final class RallyAppState {
     public func handleAppMovedToBackground() {
         if isNavigating {
             persistActiveSession(force: true)
+        }
+        if isDrivingSessionActive {
             sensorManager.ensureBackgroundNavigationActive()
         }
     }
 
     public func handleAppReturnedToForeground() {
-        UIApplication.shared.isIdleTimerDisabled = isNavigating
-        if isNavigating {
+        UIApplication.shared.isIdleTimerDisabled = isDrivingSessionActive
+        if isDrivingSessionActive {
             if isSimulatedDrive {
                 sensorManager.startSimulationKeepAlive()
             } else {
@@ -659,6 +714,7 @@ public final class RallyAppState {
         upcomingPaceNote = nil
         distanceToUpcomingNote = nil
         nextPaceNotePreview = nil
+        upcomingPaceNotesSequence = []
         upcomingNavigationStep = nil
         distanceToUpcomingNavStep = nil
         plannedCandidates = []
@@ -882,7 +938,7 @@ public final class RallyAppState {
             self.calibrationStatus = calStatus
             // During active simulation, ignore real GPS fixes so they don't hijack the simulated car
             // (CoreLocation stays active solely as the OS background keep-alive anchor!)
-            if self.navigationPhase == .navigating && self.isSimulatedDrive {
+            if self.isDrivingSessionActive && self.isSimulatedDrive {
                 return
             }
 
@@ -910,11 +966,70 @@ public final class RallyAppState {
                 aLatMPS2: self.currentLateralG * 9.80665
             )
 
-            guard self.navigationPhase == .navigating, !self.isSimulatedDrive else {
-                // Passive tracking keeps the Waze map, chevron, heading, speedometer, and nearby speed sign alive!
-                self.displayCoordinate = fused.coordinate
+            // Mode 1 Free Ride live GPS branch (20 Hz snap-to-road + ~1 Hz horizon evaluation)
+            if self.navigationPhase == .freeRide && !self.isSimulatedDrive {
                 self.currentSpeedMPS = fused.speedMPS
-                self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, fused.headingDegrees, weightSecond: 0.45)
+                self.recordTripSpeedSample(fused.speedMPS)
+                if self.wearableManager.isDemoBiometricsEnabled && self.wearableManager.latestBPM == nil {
+                    let combG = hypot(self.currentLateralG, self.currentLongitudinalG)
+                    let targetBPM = max(68.0, min(178.0, 76.0 + (fused.speedMPS * 3.6) * 0.30 + combG * 34.0))
+                    self.smoothedDemoBPM = self.smoothedDemoBPM * 0.86 + targetBPM * 0.14
+                    self.currentBPM = Int(self.smoothedDemoBPM.rounded())
+                }
+                self.appendSessionSampleIfNeeded(
+                    coord: fused.coordinate,
+                    speedMPS: fused.speedMPS,
+                    lateralG: self.currentLateralG,
+                    longitudinalG: self.currentLongitudinalG,
+                    timestamp: fused.timestamp
+                )
+                self.maybeRefreshLocalRoadGraph(around: fused.coordinate)
+                if !self.localRoadGraph.edges.isEmpty,
+                   let snap = self.freeRideEngine.snapToRoad(pose: fused, graph: self.localRoadGraph, preferredEdgeId: self.lastSnappedEdgeId) {
+                    self.lastSnappedEdgeId = snap.edgeId
+                    self.displayCoordinate = snap.snappedCoordinate
+                    let targetHdg = fused.speedMPS >= 2.5
+                        ? Self.blendAngles(snap.snappedHeadingDegrees, fused.headingDegrees, weightSecond: 0.30)
+                        : fused.headingDegrees
+                    self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, targetHdg, weightSecond: 0.35)
+                    if let lim = snap.maxSpeedKmh {
+                        self.idleRoadSpeedLimitKmh = lim
+                    }
+                    self.currentRoadDisplayName = snap.roadRef ?? snap.roadName
+                } else {
+                    self.displayCoordinate = fused.coordinate
+                    self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, fused.headingDegrees, weightSecond: 0.35)
+                }
+
+                let now = Date()
+                if now.timeIntervalSince(self.lastFreeRideEvalDate) >= 0.9 {
+                    self.lastFreeRideEvalDate = now
+                    self.evaluateFreeRide(pose: fused)
+                }
+                return
+            }
+
+            guard self.navigationPhase == .navigating, !self.isSimulatedDrive else {
+                // Passive tracking keeps the Waze map, chevron, heading, speedometer, and nearby speed sign alive
+                // with Waze-style snap-to-road whenever a local OSM road graph tile is loaded!
+                self.currentSpeedMPS = fused.speedMPS
+                self.maybeRefreshLocalRoadGraph(around: fused.coordinate)
+                if !self.localRoadGraph.edges.isEmpty,
+                   let snap = self.freeRideEngine.snapToRoad(pose: fused, graph: self.localRoadGraph, preferredEdgeId: self.lastSnappedEdgeId) {
+                    self.lastSnappedEdgeId = snap.edgeId
+                    self.displayCoordinate = snap.snappedCoordinate
+                    let targetHdg = fused.speedMPS >= 2.5
+                        ? Self.blendAngles(snap.snappedHeadingDegrees, fused.headingDegrees, weightSecond: 0.35)
+                        : fused.headingDegrees
+                    self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, targetHdg, weightSecond: 0.45)
+                    self.currentRoadDisplayName = snap.roadRef ?? snap.roadName
+                    if let lim = snap.maxSpeedKmh {
+                        self.idleRoadSpeedLimitKmh = lim
+                    }
+                } else {
+                    self.displayCoordinate = fused.coordinate
+                    self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, fused.headingDegrees, weightSecond: 0.45)
+                }
                 self.maybeRefreshNearbyIdleContext(around: fused.coordinate)
                 return
             }
@@ -943,12 +1058,12 @@ public final class RallyAppState {
                     matchedS = m.matchedS
                     self.currentDistanceS = m.matchedS
 
-                    // Continuous sub-meter road-lock with smooth blend zone (22 m -> 38 m)
+                    // Waze-class road-lock: hard snap up to 42 m, smooth blend 42 -> 55 m
                     if let snapped = m.snappedCoordinate {
-                        if m.lateralOffsetMeters <= 22.0 {
+                        if m.lateralOffsetMeters <= 42.0 {
                             self.displayCoordinate = snapped
-                        } else if m.lateralOffsetMeters <= 38.0 {
-                            let blend = (m.lateralOffsetMeters - 22.0) / 16.0
+                        } else if m.lateralOffsetMeters <= 55.0 {
+                            let blend = (m.lateralOffsetMeters - 42.0) / 13.0
                             self.displayCoordinate = GeoCoordinate(
                                 latitude: snapped.latitude + (fused.coordinate.latitude - snapped.latitude) * blend,
                                 longitude: snapped.longitude + (fused.coordinate.longitude - snapped.longitude) * blend,
@@ -980,15 +1095,21 @@ public final class RallyAppState {
                     self.displayCoordinate = fused.coordinate
                     self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, fused.headingDegrees, weightSecond: 0.35)
                     let now = Date()
-                    if let started = self.offRouteStartedAt {
-                        // Real wall-clock off-route timer (works identically at 20 Hz fg & 1 Hz bg!)
-                        if now.timeIntervalSince(started) >= 5.0,
-                           !self.isRerouting,
-                           let dest = self.destinationStop {
-                            self.triggerAutomaticReroute(from: fused.coordinate, to: dest)
+                    // Anti-reroute-spam hysteresis: require continuous off-route >= 7 s, moving >= 3.0 m/s,
+                    // and a 15 s cooldown between automatic reroutes.
+                    if fused.speedMPS >= 3.0 {
+                        if let started = self.offRouteStartedAt {
+                            if now.timeIntervalSince(started) >= 7.0,
+                               now.timeIntervalSince(self.lastRerouteDate) >= 15.0,
+                               !self.isRerouting,
+                               let dest = self.destinationStop {
+                                self.triggerAutomaticReroute(from: fused.coordinate, to: dest)
+                            }
+                        } else {
+                            self.offRouteStartedAt = now
                         }
                     } else {
-                        self.offRouteStartedAt = now
+                        self.offRouteStartedAt = nil
                     }
                 }
             } else {
@@ -1016,6 +1137,7 @@ public final class RallyAppState {
 
     private func triggerAutomaticReroute(from currentCoord: GeoCoordinate, to destination: RoutePlanStop) {
         isRerouting = true
+        lastRerouteDate = Date()
         offRouteStartedAt = nil
         audioOutput.previewText("Recalcul de l'itinéraire.")
 
@@ -2016,7 +2138,7 @@ public final class RallyAppState {
         timestamp: Date
     ) {
         guard let start = activeSessionStartedAt else { return }
-        guard isNavigating || isRecordingFreeSession else { return }
+        guard isNavigating || navigationPhase == .freeRide || isRecordingFreeSession else { return }
 
         activeSessionElapsedSeconds = max(0.0, timestamp.timeIntervalSince(start))
         let elapsedSinceLast = timestamp.timeIntervalSince(lastSessionSampleDate)
@@ -2235,10 +2357,14 @@ public final class RallyAppState {
             upcomingPaceNote = current
             distanceToUpcomingNote = max(0.0, current.distanceStart - s)
             nextPaceNotePreview = (idx + 1 < notes.count) ? notes[idx + 1] : nil
+            let seqStart = idx + 1
+            let seqEnd = min(notes.count, seqStart + 3)
+            upcomingPaceNotesSequence = seqStart < seqEnd ? Array(notes[seqStart..<seqEnd]) : []
         } else {
             upcomingPaceNote = nil
             distanceToUpcomingNote = nil
             nextPaceNotePreview = nil
+            upcomingPaceNotesSequence = []
         }
 
         if let navSteps = activePackage?.navigationSteps,
@@ -2356,6 +2482,334 @@ public final class RallyAppState {
                 self?.thermalState = state
             }
         }
+    }
+
+    // MARK: - Mode 1 Free Ride (No Destination Main-Road Rally Calls)
+
+    public func startFreeRide(simulated: Bool = false) {
+        dryRunTask?.cancel()
+        dryRunTask = nil
+        freeRideSimTask?.cancel()
+        freeRideSimTask = nil
+        roadContextTask?.cancel()
+        trafficTask?.cancel()
+
+        let runSimulated = simulated || isUITestMode
+        lastErrorMessage = nil
+        activeSpokenBanner = nil
+        spokenFreeRideCorners.removeAll()
+        freeRideHorizonSamples = []
+        freeRidePaceNotes = []
+        freeRideRoadLabel = runSimulated ? "D2566 • Route du Col de Turini" : "Recherche de la route..."
+        freeRideHorizonMeters = 0.0
+        isFreeRideAmbiguousFork = false
+        isFreeRideOffRoadPaused = false
+        upcomingFreeRideRoundaboutMeters = nil
+        upcomingPaceNote = nil
+        distanceToUpcomingNote = nil
+        nextPaceNotePreview = nil
+        upcomingPaceNotesSequence = []
+        upcomingNavigationStep = nil
+        distanceToUpcomingNavStep = nil
+        upcomingSpeedCamera = nil
+        upcomingCommunityAlert = nil
+        lastFreeRideEvalDate = .distantPast
+        tripMaxSpeedMPS = 0.0
+        tripSpeedSumMPS = 0.0
+        tripSpeedSampleCount = 0
+        currentDistanceS = 0.0
+
+        freeRideEngine = FreeRideEngine(
+            horizonMeters: 750.0,
+            vehicle: selectedVehicle,
+            grip: selectedGrip,
+            paceConfig: makeFreeRideConfig(),
+            audioLatencySeconds: audioConfig.bluetoothLatencySeconds
+        )
+
+        isSimulatedDrive = runSimulated
+        navigationPhase = .freeRide
+        beginSessionRecording(title: runSimulated ? "Free Ride (Démo)" : "Free Ride", startCoord: currentCoordinate ?? displayCoordinate)
+        UIApplication.shared.isIdleTimerDisabled = true
+        audioOutput.configureAudioSession()
+
+        Task {
+            await self.scheduler.updateConfig(self.audioConfig)
+            await self.scheduler.reset()
+        }
+
+        if runSimulated {
+            sensorManager.startSimulationKeepAlive()
+            startFreeRideSimulationLoop()
+        } else {
+            sensorManager.start()
+            if let coord = currentCoordinate ?? displayCoordinate {
+                maybeRefreshLocalRoadGraph(around: coord, force: true)
+            }
+        }
+    }
+
+    public func stopFreeRide() {
+        finalizeActiveSessionIfReady(cornersCount: spokenFreeRideCorners.count)
+        freeRideSimTask?.cancel()
+        freeRideSimTask = nil
+        sensorManager.stop()
+        UIApplication.shared.isIdleTimerDisabled = false
+        isSimulatedDrive = false
+        activeSpokenBanner = nil
+        spokenFreeRideCorners.removeAll()
+        freeRideHorizonSamples = []
+        freeRidePaceNotes = []
+        freeRideHorizonMeters = 0.0
+        isFreeRideAmbiguousFork = false
+        isFreeRideOffRoadPaused = false
+        upcomingFreeRideRoundaboutMeters = nil
+        upcomingPaceNote = nil
+        distanceToUpcomingNote = nil
+        nextPaceNotePreview = nil
+        upcomingPaceNotesSequence = []
+        currentSpeedMPS = 0.0
+        tripMaxSpeedMPS = 0.0
+        tripSpeedSumMPS = 0.0
+        tripSpeedSampleCount = 0
+        navigationPhase = .idle
+
+        Task {
+            await self.scheduler.reset()
+        }
+    }
+
+    public func switchLiveFreeRideToSimulation() {
+        startFreeRide(simulated: true)
+    }
+
+    private func makeFreeRideConfig() -> PaceNoteEngineConfig {
+        var cfg = PaceNoteEngineConfig.freeRide
+        cfg.notationSystem = notationSystem
+        cfg.segmentation = hudConfig.callDensity.makeSegmentationConfig()
+        return cfg
+    }
+
+    private func maybeRefreshLocalRoadGraph(around coord: GeoCoordinate, force: Bool = false) {
+        if isUITestMode || isSimulatedDrive { return }
+        let now = Date()
+        if !force,
+           let prev = lastGraphFetchCoord,
+           now.timeIntervalSince(lastGraphFetchDate) < 30.0,
+           GeoMath.haversineDistance(from: prev, to: coord) < 900.0 {
+            return
+        }
+        lastGraphFetchCoord = coord
+        lastGraphFetchDate = now
+        roadGraphFetchTask?.cancel()
+        roadGraphFetchTask = Task { [weak self] in
+            guard let self else { return }
+            if let fetched = await self.localRoadGraphService.graph(around: coord, forceRefresh: force),
+               !Task.isCancelled {
+                self.localRoadGraph = fetched
+            }
+        }
+    }
+
+    private func startFreeRideSimulationLoop() {
+        freeRideSimTask = Task { [weak self] in
+            guard let self else { return }
+            guard let url = Bundle.main.url(forResource: "col_du_turini_sample", withExtension: "gpx"),
+                  let data = try? Data(contentsOf: url),
+                  let track = try? GPXParser.parse(data: data),
+                  track.points.count >= 6 else {
+                self.lastErrorMessage = "Tracé de démonstration introuvable pour Free Ride."
+                self.stopFreeRide()
+                return
+            }
+
+            let demoGraph = LocalRoadGraphService.buildDemoGraph(from: track.points)
+            self.localRoadGraph = demoGraph
+
+            let refPkg = PaceNotePipeline().compile(
+                name: "Free Ride Démo",
+                points: track.points,
+                vehicle: self.selectedVehicle,
+                grip: self.selectedGrip,
+                config: self.makeFreeRideConfig()
+            )
+            let simCfg = DryRunConfig(
+                reactionTimeSeconds: self.audioConfig.reactionTimeSeconds,
+                audioOutputLatencySeconds: self.audioConfig.bluetoothLatencySeconds,
+                anticipationBrakeDecelMPS2: self.audioConfig.anticipationBrakeDecelMPS2,
+                playbackSpeedMultiplier: self.simulationSpeedMultiplier
+            )
+            let timeline = RouteDryRunSimulator.buildTimeline(for: refPkg, config: simCfg)
+            let baseDate = Date()
+
+            for await frame in RouteDryRunSimulator.playbackStream(
+                package: refPkg,
+                timeline: timeline,
+                config: simCfg,
+                frameIntervalSimSeconds: 0.25
+            ) {
+                if Task.isCancelled { break }
+                let frameTs = baseDate.addingTimeInterval(frame.elapsedSimSeconds)
+                self.currentCoordinate = frame.coordinate
+                self.currentSpeedMPS = frame.speedMPS
+                self.currentDistanceS = frame.s
+                self.trackingHealth = .nominal
+                self.recordTripSpeedSample(frame.speedMPS)
+
+                if let idx = self.nearestSampleIndex(atS: frame.s, in: refPkg.samples) {
+                    let sPt = refPkg.samples[idx]
+                    let simLatG = (frame.speedMPS * frame.speedMPS * sPt.curvature) / 9.80665
+                    let simLongG = idx < refPkg.speedProfile.count ? refPkg.speedProfile[idx].axRecommendedMPS2 / 9.80665 : 0.0
+                    self.currentLateralG = self.currentLateralG * 0.68 + max(-1.6, min(1.6, simLatG)) * 0.32
+                    self.currentLongitudinalG = self.currentLongitudinalG * 0.68 + max(-1.4, min(1.2, simLongG)) * 0.32
+                    self.currentAltitudeMeters = Int(sPt.elevation.rounded())
+                    self.currentSlopePercent = Int((sPt.slope * 100.0).rounded())
+                }
+
+                let combG = hypot(self.currentLateralG, self.currentLongitudinalG)
+                if let realBPM = self.wearableManager.latestBPM {
+                    self.currentBPM = realBPM
+                } else {
+                    let targetBPM = max(68.0, min(178.0, 76.0 + (frame.speedMPS * 3.6) * 0.30 + combG * 34.0))
+                    self.smoothedDemoBPM = self.smoothedDemoBPM * 0.86 + targetBPM * 0.14
+                    self.currentBPM = Int(self.smoothedDemoBPM.rounded())
+                }
+
+                self.appendSessionSampleIfNeeded(
+                    coord: frame.coordinate,
+                    speedMPS: frame.speedMPS,
+                    lateralG: self.currentLateralG,
+                    longitudinalG: self.currentLongitudinalG,
+                    timestamp: Date()
+                )
+
+                let pose = FusedVehicleState(
+                    coordinate: frame.coordinate,
+                    east: 0.0,
+                    north: 0.0,
+                    speedMPS: frame.speedMPS,
+                    headingDegrees: frame.headingDegrees,
+                    positionStdDevMeters: 3.5,
+                    health: .nominal,
+                    timestamp: frameTs
+                )
+                self.evaluateFreeRide(pose: pose)
+            }
+
+            if !Task.isCancelled {
+                self.stopFreeRide()
+            }
+        }
+    }
+
+    private func evaluateFreeRide(pose: FusedVehicleState) {
+        freeRideEngine.vehicle = selectedVehicle
+        freeRideEngine.grip = selectedGrip
+        freeRideEngine.paceConfig = makeFreeRideConfig()
+
+        let horizon = freeRideEngine.update(pose: pose, graph: localRoadGraph)
+        freeRideHorizonSamples = horizon.horizonSamples
+        freeRidePaceNotes = horizon.paceNotes
+        freeRideHorizonMeters = horizon.predictedHorizonMeters
+        isFreeRideAmbiguousFork = horizon.hasAmbiguousForkAhead
+        isFreeRideOffRoadPaused = horizon.isPausedOnParkingOrOffRoad
+        upcomingFreeRideRoundaboutMeters = horizon.upcomingRoundaboutDistanceMeters
+
+        if let ref = horizon.currentRoadRef, !ref.isEmpty,
+           let name = horizon.currentRoadName, !name.isEmpty {
+            freeRideRoadLabel = "\(ref) • \(name)"
+        } else if let ref = horizon.currentRoadRef, !ref.isEmpty {
+            freeRideRoadLabel = ref
+        } else if let name = horizon.currentRoadName, !name.isEmpty {
+            freeRideRoadLabel = name
+        } else {
+            freeRideRoadLabel = horizon.isPausedOnParkingOrOffRoad ? "Hors route / Parking" : "Route principale"
+        }
+        currentRoadDisplayName = horizon.currentRoadRef ?? horizon.currentRoadName
+
+        if let snapped = horizon.snappedCoordinate {
+            displayCoordinate = snapped
+        } else {
+            displayCoordinate = pose.coordinate
+        }
+        if let roadHdg = horizon.snappedHeadingDegrees {
+            let target = pose.speedMPS >= 2.5
+                ? Self.blendAngles(roadHdg, pose.headingDegrees, weightSecond: 0.30)
+                : pose.headingDegrees
+            currentHeadingDegrees = Self.blendAngles(currentHeadingDegrees, target, weightSecond: 0.40)
+        } else {
+            currentHeadingDegrees = pose.headingDegrees
+        }
+        if let lim = horizon.currentSpeedLimitKmh {
+            idleRoadSpeedLimitKmh = lim
+        }
+
+        // Horizon PaceNotes start at s = 0 directly at the vehicle position
+        upcomingPaceNote = horizon.paceNotes.first
+        distanceToUpcomingNote = horizon.paceNotes.first.map { max(0.0, $0.distanceStart) }
+        nextPaceNotePreview = horizon.paceNotes.count > 1 ? horizon.paceNotes[1] : nil
+        upcomingPaceNotesSequence = Array(horizon.paceNotes.dropFirst().prefix(3))
+
+        // Geographic deduplication so Free Ride never re-speaks the same corner twice
+        let now = pose.timestamp
+        spokenFreeRideCorners.removeAll { now.timeIntervalSince($0.spokenAt) > 90.0 }
+        let samples = horizon.horizonSamples
+        let unspoken = horizon.paceNotes.filter { note in
+            guard let apex = apexCoordinate(for: note, in: samples) else { return true }
+            return !spokenFreeRideCorners.contains { entry in
+                entry.direction == note.direction && GeoMath.haversineDistance(from: entry.coord, to: apex) <= 38.0
+            }
+        }
+        guard !unspoken.isEmpty else { return }
+
+        let chunks = PaceNoteChunker.buildChunks(from: unspoken, config: audioConfig, notationSystem: notationSystem)
+        guard let chunk = chunks.first(where: { $0.featureStartS > -5.0 }) else { return }
+
+        let requiredDist = audioConfig.callDistanceMeters(
+            currentSpeedMPS: pose.speedMPS,
+            targetSpeedMPS: chunk.targetSpeedMPS,
+            speechDurationSeconds: chunk.estimatedDurationSeconds
+        )
+        guard chunk.featureStartS <= requiredDist else { return }
+
+        let timeRemaining = pose.speedMPS > 1.0 ? (chunk.featureStartS / pose.speedMPS) : 99.0
+        let needCompression = pose.speedMPS > 8.0
+            && timeRemaining < (chunk.estimatedDurationSeconds + 0.65)
+            && chunk.urgentShortText.count < chunk.fullText.count
+        let chosenText = needCompression ? chunk.urgentShortText : chunk.fullText
+        let chosenDur = needCompression
+            ? PaceNoteChunker.estimateDuration(for: chunk.urgentShortText, cadence: audioConfig.speechCadenceMultiplier * 1.15)
+            : chunk.estimatedDurationSeconds
+
+        let noteIdsSet = Set(chunk.noteIds)
+        for note in unspoken where noteIdsSet.contains(note.id) {
+            if let apex = apexCoordinate(for: note, in: samples) {
+                spokenFreeRideCorners.append((coord: apex, direction: note.direction, spokenAt: now))
+            }
+        }
+
+        let announcement = SpokenAnnouncement(
+            priority: needCompression ? max(chunk.priority, .p1TightCorner) : chunk.priority,
+            text: chosenText,
+            urgentShortText: chunk.urgentShortText,
+            clipTokens: needCompression ? [] : chunk.clipTokens,
+            estimatedDurationSeconds: chosenDur,
+            wasCompressedForUrgency: needCompression,
+            isCustomWaypointCall: false,
+            featureDistanceS: chunk.featureStartS
+        )
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let spoken = await self.scheduler.speakDirect(announcement, now: now) {
+                self.activeSpokenBanner = spoken
+            }
+        }
+    }
+
+    private func apexCoordinate(for note: PaceNote, in samples: [RoadSample]) -> GeoCoordinate? {
+        guard let idx = nearestSampleIndex(atS: note.distanceApex, in: samples) else { return nil }
+        let s = samples[idx]
+        return GeoCoordinate(latitude: s.latitude, longitude: s.longitude, altitude: s.elevation)
     }
 
     // MARK: - Apple MapKit MKDirections Fallback (Swift 6 Sendable-safe)

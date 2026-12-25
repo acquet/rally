@@ -46,8 +46,12 @@ public actor CoDriverScheduler {
         _ package: EnrichedRoutePackage,
         notationSystem: NotationSystem = .sixToOne
     ) {
+        let filteredNotes = Self.suppressNotesCollidingWithIntersections(
+            notes: package.paceNotes,
+            steps: package.navigationSteps
+        )
         self.chunks = PaceNoteChunker.buildChunks(
-            from: package.paceNotes,
+            from: filteredNotes,
             config: config,
             notationSystem: notationSystem
         )
@@ -63,6 +67,58 @@ public actor CoDriverScheduler {
         self.activeAnnouncementPriority = nil
         self.activeSpeechEndTime = .distantPast
         self.lastSpokenAnnouncement = nil
+    }
+
+    /// Speaks an announcement directly (used by Mode 1 Free Ride), sharing priority preemption
+    /// and the active speech timer so calls never talk over each other.
+    @discardableResult
+    public func speakDirect(_ announcement: SpokenAnnouncement, now: Date = Date()) async -> SpokenAnnouncement? {
+        let isCurrentlySpeaking = now < activeSpeechEndTime
+        if !isCurrentlySpeaking {
+            activeAnnouncementPriority = nil
+        }
+
+        if isCurrentlySpeaking, let activePrio = activeAnnouncementPriority {
+            if announcement.priority <= activePrio {
+                return nil
+            }
+            activeAnnouncementPriority = announcement.priority
+            activeSpeechEndTime = now.addingTimeInterval(announcement.estimatedDurationSeconds)
+            lastSpokenAnnouncement = announcement
+            await output.speak(announcement, interruptCurrent: true)
+            return announcement
+        }
+
+        activeAnnouncementPriority = announcement.priority
+        activeSpeechEndTime = now.addingTimeInterval(announcement.estimatedDurationSeconds)
+        lastSpokenAnnouncement = announcement
+        await output.speak(announcement, interruptCurrent: false)
+        return announcement
+    }
+
+    /// Filters out auto-generated pace notes whose span overlaps a major turn-by-turn intersection
+    /// so rally calls never collide with "Tournez à gauche" / roundabout instructions.
+    private static func suppressNotesCollidingWithIntersections(
+        notes: [PaceNote],
+        steps: [NavigationStep]
+    ) -> [PaceNote] {
+        let majorSteps = steps.filter { step in
+            switch step.maneuver {
+            case .turnLeft, .turnRight, .sharpLeft, .sharpRight, .uTurn, .roundabout:
+                return true
+            default:
+                return false
+            }
+        }
+        guard !majorSteps.isEmpty else { return notes }
+        return notes.filter { note in
+            if note.isManuallyEdited { return true }
+            let lo = note.distanceStart - 22.0
+            let hi = note.distanceEnd + 18.0
+            return !majorSteps.contains { step in
+                step.distanceS >= lo && step.distanceS <= hi
+            }
+        }
     }
 
     /// Loads dynamic Mode 1 Free Ride notes for the current sliding horizon.

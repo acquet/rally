@@ -351,4 +351,103 @@ final class SensorFusionTests: XCTestCase {
         XCTAssertEqual(parsed?.gForce.x ?? 0.0, -0.45, accuracy: 0.01)
         XCTAssertEqual(parsed?.gForce.y ?? 0.0, 0.82, accuracy: 0.01)
     }
+
+    func testVehicleEKFLatencyCompensatedStateCurvesAlongYawRate() {
+        var ekf = VehicleEKF()
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+        let t0 = Date(timeIntervalSince1970: 5_000_000)
+
+        // Heading North (0°, math pi/2) at 20 m/s
+        ekf.update(gps: GPSFix(
+            coordinate: origin,
+            horizontalAccuracyMeters: 3.0,
+            speedMPS: 20.0,
+            courseDegrees: 0.0,
+            timestamp: t0
+        ))
+        // Record a crisp left yaw rate (+0.4 rad/s CCW -> bends West / negative East)
+        ekf.predict(vehicleAccelMPS2: .zero, vehicleYawRateRadS: 0.4, timestamp: t0)
+
+        let comp = ekf.latencyCompensatedState(at: t0.addingTimeInterval(0.30), maxLeadSeconds: 0.30)
+        XCTAssertNotNil(comp)
+        if let st = comp {
+            // Expected midpoint heading: pi/2 + 0.5 * 0.4 * 0.30 = pi/2 + 0.06 rad
+            // -> east = 6.0 * cos(pi/2 + 0.06) ~= -0.36 m (clearly curving West instead of straight 0.0 m!)
+            XCTAssertLessThan(st.east, -0.25)
+            XCTAssertEqual(st.north, 6.0, accuracy: 0.25)
+            XCTAssertLessThan(st.headingDegrees, 355.0)
+            XCTAssertGreaterThan(st.headingDegrees, 350.0)
+        }
+    }
+
+    func testFreeRideSnapToRoadOrthogonalProjectionAndHorizonSamples() {
+        let origin = GeoCoordinate(latitude: 43.9775, longitude: 7.3917, altitude: 1600.0)
+        let proj = LocalENUProjection(origin: origin)
+        func pt(_ e: Double, _ n: Double) -> GeoCoordinate {
+            proj.toGeodetic(ENUCoordinate(east: e, north: n, up: 0.0))
+        }
+
+        // Main secondary road running North with a sharp curve ahead (so horizon produces samples & pace notes)
+        let edge1 = RoadGraphEdge(
+            id: "main_1",
+            startNodeId: "n0",
+            endNodeId: "n1",
+            coordinates: [pt(0, 0), pt(0, 120)],
+            roadClass: .secondary,
+            refCode: "D2566",
+            name: "Route de Turini",
+            maxSpeedKmh: 70
+        )
+        let edge2 = RoadGraphEdge(
+            id: "main_2",
+            startNodeId: "n1",
+            endNodeId: "n2",
+            coordinates: [pt(0, 120), pt(10, 145), pt(35, 165), pt(75, 175), pt(130, 175)],
+            roadClass: .secondary,
+            refCode: "D2566",
+            name: "Route de Turini",
+            maxSpeedKmh: 70
+        )
+        // Nearby parallel service driveway that should lose to the secondary road
+        let driveway = RoadGraphEdge(
+            id: "svc_1",
+            startNodeId: "s0",
+            endNodeId: "s1",
+            coordinates: [pt(24, 0), pt(24, 120)],
+            roadClass: .serviceOrParking,
+            name: "Parking"
+        )
+
+        let graph = LocalRoadGraph(edges: [edge1, edge2, driveway])
+        var engine = FreeRideEngine(horizonMeters: 600.0)
+
+        // Vehicle sits at segment midpoint (east: +11 m, north: 60 m) heading North
+        let pose = FusedVehicleState(
+            coordinate: pt(11.0, 60.0),
+            east: 11.0,
+            north: 60.0,
+            speedMPS: 18.0,
+            headingDegrees: 0.0,
+            positionStdDevMeters: 4.0
+        )
+
+        let snap = engine.snapToRoad(pose: pose, graph: graph)
+        XCTAssertNotNil(snap)
+        XCTAssertEqual(snap?.edgeId, "main_1", "Should prefer main secondary road over parallel service road")
+        XCTAssertEqual(snap?.lateralOffsetMeters ?? 99.0, 11.0, accuracy: 0.5)
+        XCTAssertEqual(snap?.roadRef, "D2566")
+        XCTAssertEqual(snap?.maxSpeedKmh, 70)
+        // Verify orthogonal projection hit midpoint (north ~60 m), NOT endpoint vertex (0 or 120 m)
+        if let sc = snap?.snappedCoordinate {
+            let sEnu = proj.toENU(sc)
+            XCTAssertEqual(sEnu.east, 0.0, accuracy: 0.4)
+            XCTAssertEqual(sEnu.north, 60.0, accuracy: 0.6)
+        }
+
+        let horizon = engine.update(pose: pose, graph: graph)
+        XCTAssertEqual(horizon.currentRoadRef, "D2566")
+        XCTAssertNotNil(horizon.snappedCoordinate)
+        XCTAssertFalse(horizon.horizonSamples.isEmpty, "FreeRideHorizon must expose compiled horizonSamples for map rendering")
+        XCTAssertFalse(horizon.paceNotes.isEmpty, "Right curve on main_2 must produce live Free Ride pace note")
+    }
 }

@@ -222,6 +222,13 @@ struct SettingsView: View {
                         }
                         Slider(value: $appState.audioConfig.bluetoothLatencySeconds, in: 0.0...0.45, step: 0.025)
                     }
+
+                    Toggle("Bip intercom avant alerte critique", isOn: Binding(
+                        get: { appState.audioOutput.isIntercomChimeEnabled },
+                        set: { appState.audioOutput.isIntercomChimeEnabled = $0 }
+                    ))
+                    .tint(appState.hudConfig.accentTheme.color)
+                    .accessibilityIdentifier("intercomChimeToggle")
                 }
 
                 Section("Mode d'Affichage & Sécurité") {

@@ -68,6 +68,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
     private var hasLockedDrivingCourse = false
     private var trackingStartedAt: Date?
     private var lastValidGPSTimestamp: Date?
+    private var lastGoodGPSTimestamp: Date?
     private var lastCourseRef: (coord: GeoCoordinate, timestamp: Date)?
     private var isRunning = false
     private var isPassiveTracking = false
@@ -288,7 +289,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
             imuPublishCounter = 0
             calibrationStatus = calibrator.status
             let now = Date()
-            if var fused = ekf.latencyCompensatedState(at: now, maxLeadSeconds: 0.40) ?? ekf.currentState(at: sample.timestamp) {
+            if var fused = ekf.latencyCompensatedState(at: now, maxLeadSeconds: 0.16) ?? ekf.currentState(at: sample.timestamp) {
                 if !hasLockedDrivingCourse, fused.speedMPS < 2.0, let compass = latestCompassHeadingDegrees {
                     fused.headingDegrees = compass
                 }
@@ -376,10 +377,15 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
             rejectedOutlierCount += 1
             return
         }
-        // Once initialized with a good fix, ignore low-quality cell-tower jumps (> 45 m)
-        if ekf.isInitialized && fix.horizontalAccuracyMeters > 45.0 {
-            rejectedOutlierCount += 1
-            return
+        // Once initialized with a good fix, ignore multipath/cell jumps > 35 m while we had a good fix (<= 15 m)
+        // in the last 10 s; keep a 45 m allowance after longer blackouts so tunnel recovery stays snappy.
+        if ekf.isInitialized {
+            let hadRecentGoodFix = lastGoodGPSTimestamp.map { fix.timestamp.timeIntervalSince($0) <= 10.0 } ?? false
+            let maxAllowedAccuracy = hadRecentGoodFix ? 35.0 : 45.0
+            if fix.horizontalAccuracyMeters > maxAllowedAccuracy {
+                rejectedOutlierCount += 1
+                return
+            }
         }
 
         // Synthesize course from displacement when CoreLocation leaves course invalid (-1) at low-speed starts
@@ -415,6 +421,9 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
             }
         }
         lastValidGPSTimestamp = fix.timestamp
+        if fix.horizontalAccuracyMeters <= 15.0 {
+            lastGoodGPSTimestamp = fix.timestamp
+        }
         latestLatencySeconds = max(0.0, now.timeIntervalSince(fix.timestamp))
         latestHorizontalAccuracyMeters = fix.horizontalAccuracyMeters
 
@@ -430,7 +439,7 @@ public final class IOSLocationAndMotionManager: NSObject, CLLocationManagerDeleg
         }
         ekf.update(gps: fix)
         calibrationStatus = calibrator.status
-        if var fused = ekf.latencyCompensatedState(at: now, maxLeadSeconds: 0.40) ?? ekf.currentState(at: fix.timestamp) {
+        if var fused = ekf.latencyCompensatedState(at: now, maxLeadSeconds: 0.16) ?? ekf.currentState(at: fix.timestamp) {
             if !hasLockedDrivingCourse, fused.speedMPS < 2.0, let compass = latestCompassHeadingDegrees {
                 fused.headingDegrees = compass
             }
