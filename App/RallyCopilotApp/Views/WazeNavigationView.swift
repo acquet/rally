@@ -190,19 +190,22 @@ struct WazeNavigationView: View {
                 UserAnnotation()
             }
 
-            // Active Route Polyline & Severity-Colored Corners (round joins avoid hairpin miter spikes)
+            // Active Route Polyline & Severity-Colored Corners (chunked to prevent MapKit decimation on long routes!)
             if (appState.navigationPhase == .previewingRoute || appState.navigationPhase == .navigating),
                let pkg = appState.activePackage, pkg.samples.count >= 2 {
-                MapPolyline(coordinates: pkg.samples.map {
-                    CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
-                })
-                .stroke(
-                    accentColor.opacity(0.75),
-                    style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
-                )
+                let chunks = activeRoutePolylineChunks(for: pkg)
+                ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                    if chunk.count >= 2 {
+                        MapPolyline(coordinates: chunk)
+                            .stroke(
+                                accentColor.opacity(0.75),
+                                style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
+                            )
+                    }
+                }
 
                 if appState.hudConfig.showCornerSeverityColors {
-                    ForEach(pkg.paceNotes) { note in
+                    ForEach(visiblePaceNotes(for: pkg)) { note in
                         let segCoords = cornerCoordinates(for: note, in: pkg.samples)
                         if segCoords.count >= 2 {
                             MapPolyline(coordinates: segCoords)
@@ -211,6 +214,25 @@ struct WazeNavigationView: View {
                                     style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round)
                                 )
                         }
+                    }
+                }
+
+                // Custom User-Authored Waypoint Voice Calls attached to this route
+                ForEach(pkg.customWaypoints) { wp in
+                    let label = wp.title ?? wp.calls.first?.spokenText ?? "Call perso"
+                    Annotation(label, coordinate: CLLocationCoordinate2D(latitude: wp.coordinate.latitude, longitude: wp.coordinate.longitude)) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.black.opacity(0.92))
+                                .frame(width: 28, height: 28)
+                            Circle()
+                                .stroke(Color.purple, lineWidth: 2)
+                                .frame(width: 28, height: 28)
+                            Image(systemName: "megaphone.fill")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.purple)
+                        }
+                        .shadow(color: .black.opacity(0.6), radius: 4)
                     }
                 }
 
@@ -235,9 +257,10 @@ struct WazeNavigationView: View {
                 }
             }
 
-            // User-Reported Alerts (Danger / Bump / Custom Voice Note)
+            // User-Reported Alerts (Police / Danger / Bump / Custom Voice Note)
             ForEach(appState.userAlerts.filter { $0.kind != .radar }) { alert in
                 let alertColor: Color = switch alert.kind {
+                case .police: .blue
                 case .danger: .red
                 case .bump: .yellow
                 case .customCall: .cyan
@@ -1009,6 +1032,28 @@ struct WazeNavigationView: View {
                 .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.2), lineWidth: cardStrokeWidth))
             }
 
+            // Custom Waypoint Call live banner (purple accent)
+            if let spoken = appState.activeSpokenBanner, spoken.isCustomWaypointCall {
+                HStack(spacing: 8) {
+                    Image(systemName: "megaphone.fill")
+                        .foregroundStyle(.purple)
+                    Text(spoken.text)
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(cardBgColor, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(.purple, lineWidth: 1.5))
+            }
+
+            // Interactive Waze-style Community Alert Banner (Police / Danger / Bump with voting)
+            if let comm = appState.upcomingCommunityAlert {
+                upcomingCommunityAlertBanner(alert: comm.alert, distanceMeters: comm.distanceMeters)
+            }
+
             // Fixed Radar / Speed Camera Alert Banner
             if appState.hudConfig.showRadarAlerts, let radar = appState.upcomingSpeedCamera {
                 upcomingRadarBanner(camera: radar.camera, distanceMeters: radar.distanceMeters)
@@ -1440,6 +1485,70 @@ struct WazeNavigationView: View {
         .minimumScaleFactor(0.80)
     }
 
+    private func upcomingCommunityAlertBanner(alert: UserMapAlert, distanceMeters: Double) -> some View {
+        let dist = max(0, Int((distanceMeters / 10.0).rounded()) * 10)
+        let color: Color = switch alert.kind {
+        case .police: .blue
+        case .danger: .red
+        case .bump: .yellow
+        case .customCall: .cyan
+        case .radar: .orange
+        }
+        return HStack(spacing: 8) {
+            Image(systemName: alert.kind.systemImage)
+                .font(.callout.bold())
+                .foregroundStyle(color)
+                .frame(width: 28, height: 28)
+                .background(color.opacity(0.20), in: Circle())
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(alert.kind.titleFR.uppercased())
+                        .font(.caption.weight(.black))
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                    Text("• \(dist) m")
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(.white)
+                }
+                Text("\(alert.spokenText) (\(alert.confirmationsCount)×)")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 2)
+
+            Button {
+                appState.confirmUserAlert(id: alert.id)
+            } label: {
+                Image(systemName: "hand.thumbsup.fill")
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(.green.opacity(0.85), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Toujours là")
+
+            Button {
+                appState.dismissUserAlert(id: alert.id)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(.white.opacity(0.18), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Plus là")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(cardBgColor, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(color, lineWidth: 1.6))
+    }
+
     private func upcomingRadarBanner(camera: SpeedCameraAlert, distanceMeters: Double) -> some View {
         let dist = max(0, Int((distanceMeters / 10.0).rounded()) * 10)
         return HStack(spacing: 10) {
@@ -1450,10 +1559,19 @@ struct WazeNavigationView: View {
                 .background(.orange.opacity(0.2), in: Circle())
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("ZONE RADAR")
-                    .font(.caption.weight(.black))
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(camera.radarTypeLabel.uppercased())
+                        .font(.caption.weight(.black))
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                    Text(camera.sourceName)
+                        .font(.system(size: 8, weight: .black))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(camera.sourceName == "Officiel FR" ? Color.green : Color.orange, in: Capsule())
+                        .fixedSize()
+                }
                 Text(camera.maxSpeedKmh.map { "Limitation \($0) km/h" } ?? "Contrôle vitesse")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.9))
@@ -1769,10 +1887,74 @@ struct WazeNavigationView: View {
         return s
     }
 
+    private func activeRoutePolylineChunks(for pkg: EnrichedRoutePackage) -> [[CLLocationCoordinate2D]] {
+        let samples = pkg.samples
+        guard samples.count >= 2 else { return [] }
+        let coords: [CLLocationCoordinate2D]
+        if appState.navigationPhase == .navigating {
+            let startIdx = firstSampleIndex(atLeastS: max(0.0, appState.currentDistanceS - 250.0), in: samples)
+            let endIdx = min(samples.count - 1, firstSampleIndex(atLeastS: appState.currentDistanceS + 2500.0, in: samples))
+            let lo = min(startIdx, endIdx)
+            coords = samples[lo...endIdx].map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+        } else {
+            let step = max(1, samples.count / 750)
+            var sampled: [CLLocationCoordinate2D] = []
+            sampled.reserveCapacity(min(samples.count, 760))
+            var idx = 0
+            while idx < samples.count {
+                sampled.append(CLLocationCoordinate2D(latitude: samples[idx].latitude, longitude: samples[idx].longitude))
+                idx += step
+            }
+            if let last = samples.last, (samples.count - 1) % step != 0 {
+                sampled.append(CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude))
+            }
+            coords = sampled
+        }
+        return chunkedCoordinates(coords, chunkSize: 180)
+    }
+
+    private func chunkedCoordinates(_ coords: [CLLocationCoordinate2D], chunkSize: Int) -> [[CLLocationCoordinate2D]] {
+        guard coords.count > chunkSize, chunkSize >= 2 else { return coords.isEmpty ? [] : [coords] }
+        var chunks: [[CLLocationCoordinate2D]] = []
+        var start = 0
+        while start < coords.count - 1 {
+            let end = min(coords.count, start + chunkSize)
+            chunks.append(Array(coords[start..<end]))
+            if end == coords.count { break }
+            start = end - 1 // 1-vertex overlap keeps segments joined seamlessly
+        }
+        return chunks
+    }
+
+    private func visiblePaceNotes(for pkg: EnrichedRoutePackage) -> [PaceNote] {
+        guard appState.navigationPhase == .navigating else { return pkg.paceNotes }
+        let lo = appState.currentDistanceS - 200.0
+        let hi = appState.currentDistanceS + 2500.0
+        return pkg.paceNotes.filter { $0.distanceEnd >= lo && $0.distanceStart <= hi }
+    }
+
     private func cornerCoordinates(for note: PaceNote, in samples: [RoadSample]) -> [CLLocationCoordinate2D] {
-        samples
-            .filter { $0.s >= note.distanceStart && $0.s <= note.distanceEnd }
-            .map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+        guard samples.count >= 2 else { return [] }
+        let rawStart = firstSampleIndex(atLeastS: note.distanceStart, in: samples)
+        let rawEnd = firstSampleIndex(atLeastS: note.distanceEnd, in: samples)
+        let lo = max(0, rawStart - 1)
+        let hi = min(samples.count - 1, max(rawStart, rawEnd) + 1)
+        guard lo < hi else { return [] }
+        return samples[lo...hi].map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+    }
+
+    private func firstSampleIndex(atLeastS targetS: Double, in samples: [RoadSample]) -> Int {
+        var lo = 0
+        var hi = samples.count - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if samples[mid].s < targetS {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
     }
 
     private func formatDuration(_ seconds: Double) -> String {

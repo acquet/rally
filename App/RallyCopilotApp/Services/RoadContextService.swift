@@ -11,19 +11,40 @@ public struct SpeedCameraAlert: Codable, Hashable, Sendable, Identifiable {
     public let maxSpeedKmh: Int?
     public let snappedRouteS: Double?
     public let label: String
+    public let radarTypeLabel: String
+    public let sourceName: String
 
     public init(
         id: String,
         coordinate: GeoCoordinate,
         maxSpeedKmh: Int? = nil,
         snappedRouteS: Double? = nil,
-        label: String = "Zone radar"
+        label: String = "Zone radar",
+        radarTypeLabel: String = "Zone radar",
+        sourceName: String = "OSM"
     ) {
         self.id = id
         self.coordinate = coordinate
         self.maxSpeedKmh = maxSpeedKmh
         self.snappedRouteS = snappedRouteS
         self.label = label
+        self.radarTypeLabel = radarTypeLabel
+        self.sourceName = sourceName
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, coordinate, maxSpeedKmh, snappedRouteS, label, radarTypeLabel, sourceName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        coordinate = try c.decode(GeoCoordinate.self, forKey: .coordinate)
+        maxSpeedKmh = try c.decodeIfPresent(Int.self, forKey: .maxSpeedKmh)
+        snappedRouteS = try c.decodeIfPresent(Double.self, forKey: .snappedRouteS)
+        label = try c.decode(String.self, forKey: .label)
+        radarTypeLabel = try c.decodeIfPresent(String.self, forKey: .radarTypeLabel) ?? "Zone radar"
+        sourceName = try c.decodeIfPresent(String.self, forKey: .sourceName) ?? "OSM"
     }
 }
 
@@ -126,6 +147,7 @@ public struct LiveWeatherBadgeData: Codable, Equatable, Sendable {
 public actor RoadContextService {
     private let overpassURL = URL(string: "https://overpass-api.de/api/interpreter")!
     private let session: URLSession
+    private let officialRadars = OfficialRadarsService()
 
     private struct CachedNearbyEntry {
         let context: NearbyRoadContext
@@ -170,16 +192,21 @@ public actor RoadContextService {
           way["highway"](\(bbox));
           node["highway"="speed_camera"](\(bbox));
           node["enforcement"="maxspeed"](\(bbox));
+          node["enforcement"="average_speed"](\(bbox));
+          node["enforcement"="traffic_signals"](\(bbox));
+          node["man_made"="surveillance"]["surveillance:type"="camera"](\(bbox));
         );
         out tags geom;
         """
 
+        async let officialTask = officialRadars.radarsAlongRoute(samples: samples, origin: origin, maxLateralMeters: 55.0)
         guard let body = encodeFormQuery(query),
               let data = await postOverpass(body: body),
               let decoded = try? JSONDecoder().decode(OverpassResponse.self, from: data) else {
+            let officialOnly = await officialTask
             return RouteRoadContext(
                 sampleSpeedLimitsKmh: Array(repeating: nil, count: samples.count),
-                speedCameras: []
+                speedCameras: officialOnly
             )
         }
 
@@ -193,7 +220,11 @@ public actor RoadContextService {
         for el in decoded.elements {
             guard let tags = el.tags else { continue }
             if el.type == "node", let lat = el.lat, let lon = el.lon {
-                let isCam = tags["highway"] == "speed_camera" || tags["enforcement"] == "maxspeed"
+                let isCam = tags["highway"] == "speed_camera"
+                    || tags["enforcement"] == "maxspeed"
+                    || tags["enforcement"] == "average_speed"
+                    || tags["enforcement"] == "traffic_signals"
+                    || (tags["man_made"] == "surveillance" && tags["surveillance:type"] == "camera")
                 guard isCam else { continue }
                 let camId = "osm-\(el.id ?? Int64(lat * 1_000_000))"
                 guard !seenCamIds.contains(camId) else { continue }
@@ -212,12 +243,21 @@ public actor RoadContextService {
                 if let snappedS {
                     seenCamIds.insert(camId)
                     let limit = Self.parseMaxSpeedKmh(tags["maxspeed"])
+                    let rType: String = if tags["enforcement"] == "average_speed" {
+                        "Radar tronçon"
+                    } else if tags["enforcement"] == "traffic_signals" {
+                        "Radar feu rouge"
+                    } else {
+                        "Radar fixe"
+                    }
                     cameras.append(SpeedCameraAlert(
                         id: camId,
                         coordinate: coord,
                         maxSpeedKmh: limit,
                         snappedRouteS: snappedS,
-                        label: limit.map { "Radar fixe • \($0) km/h" } ?? "Zone radar"
+                        label: limit.map { "\(rType) • \($0) km/h" } ?? rType,
+                        radarTypeLabel: rType,
+                        sourceName: "OSM"
                     ))
                 }
             } else if el.type == "way", let geom = el.geometry, geom.count >= 2, let hw = tags["highway"] {
@@ -253,8 +293,9 @@ public actor RoadContextService {
             }
         }
 
-        cameras.sort { ($0.snappedRouteS ?? 0) < ($1.snappedRouteS ?? 0) }
-        return RouteRoadContext(sampleSpeedLimitsKmh: limits, speedCameras: cameras)
+        let official = await officialTask
+        let merged = Self.mergeAndDeduplicateCameras(official: official, osm: cameras)
+        return RouteRoadContext(sampleSpeedLimitsKmh: limits, speedCameras: merged)
     }
 
     /// Lightweight idle lookup around the user's current coordinate (~800 m box), cached by ~1.5 km cell for 5 minutes.
@@ -279,14 +320,18 @@ public actor RoadContextService {
           way["highway"](around:90,\(String(format: "%.5f,%.5f", center.latitude, center.longitude)));
           node["highway"="speed_camera"](\(bbox));
           node["enforcement"="maxspeed"](\(bbox));
+          node["enforcement"="average_speed"](\(bbox));
+          node["enforcement"="traffic_signals"](\(bbox));
         );
         out tags geom;
         """
 
+        async let officialNearTask = officialRadars.radarsNear(center, radiusMeters: 1200.0)
         guard let body = encodeFormQuery(query),
               let data = await postOverpass(body: body),
               let decoded = try? JSONDecoder().decode(OverpassResponse.self, from: data) else {
-            return nil
+            let officialOnly = await officialNearTask
+            return officialOnly.isEmpty ? nil : NearbyRoadContext(speedLimitKmh: nil, nearbyCameras: officialOnly)
         }
 
         let proj = LocalENUProjection(origin: center)
@@ -306,20 +351,34 @@ public actor RoadContextService {
                     bestLimit = limit
                 }
             } else if el.type == "node", let lat = el.lat, let lon = el.lon {
-                let isCam = tags["highway"] == "speed_camera" || tags["enforcement"] == "maxspeed"
+                let isCam = tags["highway"] == "speed_camera"
+                    || tags["enforcement"] == "maxspeed"
+                    || tags["enforcement"] == "average_speed"
+                    || tags["enforcement"] == "traffic_signals"
                 guard isCam else { continue }
                 let limit = Self.parseMaxSpeedKmh(tags["maxspeed"])
+                let rType: String = if tags["enforcement"] == "average_speed" {
+                    "Radar tronçon"
+                } else if tags["enforcement"] == "traffic_signals" {
+                    "Radar feu rouge"
+                } else {
+                    "Radar fixe"
+                }
                 cameras.append(SpeedCameraAlert(
                     id: "osm-\(el.id ?? Int64(lat * 1_000_000))",
                     coordinate: GeoCoordinate(latitude: lat, longitude: lon),
                     maxSpeedKmh: limit,
                     snappedRouteS: nil,
-                    label: limit.map { "Radar fixe • \($0) km/h" } ?? "Zone radar"
+                    label: limit.map { "\(rType) • \($0) km/h" } ?? rType,
+                    radarTypeLabel: rType,
+                    sourceName: "OSM"
                 ))
             }
         }
 
-        let ctx = NearbyRoadContext(speedLimitKmh: bestLimit, nearbyCameras: cameras)
+        let officialNear = await officialNearTask
+        let merged = Self.mergeAndDeduplicateCameras(official: officialNear, osm: cameras)
+        let ctx = NearbyRoadContext(speedLimitKmh: bestLimit, nearbyCameras: merged)
         nearbyCache[key] = CachedNearbyEntry(context: ctx, fetchedAt: Date())
         return ctx
     }
@@ -519,6 +578,34 @@ public actor RoadContextService {
             return val
         }
         return nil
+    }
+
+    private static func mergeAndDeduplicateCameras(
+        official: [SpeedCameraAlert],
+        osm: [SpeedCameraAlert]
+    ) -> [SpeedCameraAlert] {
+        var result: [SpeedCameraAlert] = official
+        for cam in osm {
+            if let dupIdx = result.firstIndex(where: {
+                GeoMath.haversineDistance(from: $0.coordinate, to: cam.coordinate) <= 75.0
+            }) {
+                // Keep official FR entry unless it lacks speed limit and OSM has it
+                if result[dupIdx].maxSpeedKmh == nil, let osmLimit = cam.maxSpeedKmh {
+                    result[dupIdx] = SpeedCameraAlert(
+                        id: result[dupIdx].id,
+                        coordinate: result[dupIdx].coordinate,
+                        maxSpeedKmh: osmLimit,
+                        snappedRouteS: result[dupIdx].snappedRouteS ?? cam.snappedRouteS,
+                        label: "\(result[dupIdx].radarTypeLabel) • \(osmLimit) km/h",
+                        radarTypeLabel: result[dupIdx].radarTypeLabel,
+                        sourceName: result[dupIdx].sourceName
+                    )
+                }
+            } else {
+                result.append(cam)
+            }
+        }
+        return result.sorted { ($0.snappedRouteS ?? 0) < ($1.snappedRouteS ?? 0) }
     }
 
     private static func minDistanceToPolyline(_ pt: ENUCoordinate, polyline: [ENUCoordinate]) -> Double {

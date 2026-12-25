@@ -112,17 +112,28 @@ public struct PaceNotePipeline: Sendable {
             verticalCutoffMeters: config.verticalCutoffMeters
         )
 
-        // Build RoadSample array with exact back-projected WGS84 coordinates
+        // Build RoadSample array with exact back-projected WGS84 coordinates snapped monotonically
+        // onto the unsmoothed input centerline so map polylines hug the real road even on tight hairpins
+        // while keeping curvature, slope, and heading from the smoothed geometric profile.
         var roadSamples: [RoadSample] = []
         roadSamples.reserveCapacity(smoothed.count)
+        var lastMatchedSeg = 0
         for pt in smoothed {
-            let geo = projection.toGeodetic(ENUCoordinate(east: pt.east, north: pt.north, up: pt.up - (projection.origin.altitude ?? 0.0)))
+            let (projE, projN, matchedSeg) = Self.projectMonotonicOntoTrack(
+                east: pt.east,
+                north: pt.north,
+                resampled: resampled,
+                startSeg: lastMatchedSeg,
+                window: 35
+            )
+            lastMatchedSeg = matchedSeg
+            let geo = projection.toGeodetic(ENUCoordinate(east: projE, north: projN, up: pt.up - (projection.origin.altitude ?? 0.0)))
             roadSamples.append(RoadSample(
                 s: pt.s,
                 latitude: geo.latitude,
                 longitude: geo.longitude,
-                east: pt.east,
-                north: pt.north,
+                east: projE,
+                north: projN,
                 elevation: pt.up,
                 rawElevation: pt.rawUp,
                 slope: pt.slope,
@@ -204,5 +215,51 @@ public struct PaceNotePipeline: Sendable {
         )
         package.checksum = package.computeChecksum()
         return package
+    }
+
+    /// Monotonically projects a smoothed point orthogonally onto a local window of the unsmoothed
+    /// resampled polyline so tight hairpins never jump backwards and rendered paths hug the real road.
+    private static func projectMonotonicOntoTrack(
+        east: Double,
+        north: Double,
+        resampled: [ENUTrackSample],
+        startSeg: Int,
+        window: Int
+    ) -> (east: Double, north: Double, matchedSeg: Int) {
+        let count = resampled.count
+        guard count >= 2 else {
+            return (east, north, 0)
+        }
+        let maxSeg = count - 2
+        let lo = max(0, min(startSeg, maxSeg))
+        let hi = min(maxSeg, lo + max(1, window))
+
+        var bestDistSq = Double.greatestFiniteMagnitude
+        var bestE = east
+        var bestN = north
+        var bestSeg = lo
+
+        for seg in lo...hi {
+            let a = resampled[seg]
+            let b = resampled[seg + 1]
+            let vx = b.east - a.east
+            let vy = b.north - a.north
+            let lenSq = vx * vx + vy * vy
+            let t = lenSq > 1e-12
+                ? max(0.0, min(1.0, ((east - a.east) * vx + (north - a.north) * vy) / lenSq))
+                : 0.0
+            let pe = a.east + t * vx
+            let pn = a.north + t * vy
+            let de = east - pe
+            let dn = north - pn
+            let dSq = de * de + dn * dn
+            if dSq < bestDistSq {
+                bestDistSq = dSq
+                bestE = pe
+                bestN = pn
+                bestSeg = seg
+            }
+        }
+        return (bestE, bestN, bestSeg)
     }
 }

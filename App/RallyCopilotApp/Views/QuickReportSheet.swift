@@ -62,6 +62,16 @@ struct QuickReportSheet: View {
                 }
 
                 reportTile(
+                    title: "Police",
+                    icon: "shield.lefthalf.filled",
+                    color: .blue,
+                    identifier: "reportPoliceButton"
+                ) {
+                    appState.addQuickUserAlert(kind: .police)
+                    dismiss()
+                }
+
+                reportTile(
                     title: "Danger",
                     icon: "exclamationmark.triangle.fill",
                     color: .red,
@@ -80,16 +90,29 @@ struct QuickReportSheet: View {
                     appState.addQuickUserAlert(kind: .bump)
                     dismiss()
                 }
-
-                reportTile(
-                    title: "Note perso",
-                    icon: "megaphone.fill",
-                    color: .cyan,
-                    identifier: "reportCustomCallButton"
-                ) {
-                    showCustomTextField = true
-                }
             }
+
+            Button {
+                showCustomTextField = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "megaphone.fill")
+                        .foregroundStyle(.cyan)
+                    Text("Note perso / Call vocal")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .background(Color.cyan.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.cyan.opacity(0.60), lineWidth: 1.4))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("reportCustomCallButton")
         }
     }
 

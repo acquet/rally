@@ -9,6 +9,7 @@ struct SavedRoutesView: View {
     @Bindable var appState: RallyAppState
     @State private var showGPXImporter = false
     @State private var showNewRouteSheet = false
+    @State private var editingCallsRouteId: UUID?
     @State private var routeToDelete: SavedRallyRoute?
 
     var body: some View {
@@ -65,8 +66,23 @@ struct SavedRoutesView: View {
                 }
             }
             .sheet(isPresented: $showNewRouteSheet) {
-                NewSavedRouteSheet(appState: appState)
-                    .preferredColorScheme(.dark)
+                RouteBuilderSheet(appState: appState) { saved, openCalls in
+                    if openCalls {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            editingCallsRouteId = saved.id
+                        }
+                    }
+                }
+                .preferredColorScheme(.dark)
+            }
+            .sheet(isPresented: Binding(
+                get: { editingCallsRouteId != nil },
+                set: { if !$0 { editingCallsRouteId = nil } }
+            )) {
+                if let rid = editingCallsRouteId {
+                    RouteCallsEditorView(appState: appState, routeId: rid)
+                        .preferredColorScheme(.dark)
+                }
             }
             .confirmationDialog(
                 "Supprimer cet itinéraire ?",
@@ -115,6 +131,11 @@ struct SavedRoutesView: View {
                 }
                 Spacer(minLength: 4)
                 Menu {
+                    Button {
+                        editingCallsRouteId = route.id
+                    } label: {
+                        Label("Éditer mes calls", systemImage: "megaphone.fill")
+                    }
                     Button {
                         _ = appState.createSegmentFromSavedRoute(id: route.id)
                         appState.selectedTab = .chrono
@@ -167,13 +188,31 @@ struct SavedRoutesView: View {
                 }
             }
 
-            // Source Completeness Chips
-            HStack(spacing: 6) {
+            // Source Completeness Chips + Custom Calls Editor pill
+            HStack(spacing: 5) {
                 sourceChip(label: "OSM", state: route.statusForLayer("osm"))
                 sourceChip(label: "Alti", state: route.statusForLayer("elevation"))
                 sourceChip(label: "Météo", state: route.statusForLayer("weather"))
                 sourceChip(label: "3D", state: route.isEnrichedOffline ? .ok : nil)
-                Spacer()
+                Spacer(minLength: 4)
+                Button {
+                    editingCallsRouteId = route.id
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "megaphone.fill")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(route.package.customWaypoints.isEmpty ? "Calls" : "Calls (\(route.package.customWaypoints.count))")
+                            .font(.system(size: 10, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.purple)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.purple.opacity(0.18), in: Capsule())
+                    .overlay(Capsule().stroke(.purple.opacity(0.55), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("editRouteCallsButton")
             }
 
             // Enrichment Progress
@@ -270,98 +309,5 @@ struct SavedRoutesView: View {
 
     private func formatDistance(_ meters: Double) -> String {
         meters >= 1000 ? String(format: "%.1f km", meters / 1000.0) : "\(Int(meters.rounded())) m"
-    }
-}
-
-// MARK: - Create Predefined Route A -> B Sheet
-
-private struct NewSavedRouteSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Bindable var appState: RallyAppState
-
-    @State private var name: String = ""
-    @State private var destQuery: String = ""
-    @State private var preferSmall: Bool = true
-    @State private var isCreating: Bool = false
-    @State private var errorMessage: String?
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Nom de l'itinéraire") {
-                    TextField("Ex: Col de la Bonette", text: $name)
-                }
-
-                Section("Destination") {
-                    TextField("Ville, col ou adresse...", text: $destQuery)
-                        .autocorrectionDisabled()
-                    Toggle("Privilégier les petites routes", isOn: $preferSmall)
-                        .tint(appState.hudConfig.accentTheme.color)
-                }
-
-                if let err = errorMessage {
-                    Section {
-                        Text(err)
-                            .font(.caption.bold())
-                            .foregroundStyle(.red)
-                    }
-                }
-
-                Section {
-                    Button {
-                        Task { await createRoute() }
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if isCreating {
-                                ProgressView().tint(.white)
-                            } else {
-                                Label("Calculer & enregistrer", systemImage: "checkmark.circle.fill")
-                                    .font(.headline.bold())
-                            }
-                            Spacer()
-                        }
-                    }
-                    .disabled(isCreating || destQuery.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            }
-            .navigationTitle("Nouvel itinéraire")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Annuler") { dismiss() }
-                }
-            }
-        }
-    }
-
-    private func createRoute() async {
-        guard let startCoord = appState.currentCoordinate ?? appState.displayCoordinate else {
-            errorMessage = "Position GPS actuelle introuvable."
-            return
-        }
-        isCreating = true
-        errorMessage = nil
-        defer { isCreating = false }
-
-        guard let dest = await appState.placeSearch.searchFirst(query: destQuery, near: startCoord) else {
-            errorMessage = "Destination introuvable."
-            return
-        }
-        let routeName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? dest.label
-            : name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let start = RoutePlanStop(label: "Départ", coordinate: startCoord)
-        if let saved = await appState.createSavedRouteFromPlan(
-            name: routeName,
-            start: start,
-            destination: dest,
-            preferSmall: preferSmall
-        ) {
-            dismiss()
-            Task { await appState.enrichSavedRoute(id: saved.id) }
-        } else {
-            errorMessage = "Impossible de calculer le tracé."
-        }
     }
 }

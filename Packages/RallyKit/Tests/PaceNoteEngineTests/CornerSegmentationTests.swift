@@ -138,4 +138,34 @@ final class CornerSegmentationTests: XCTestCase {
         let enPkg = pipeline.compileENU(name: "EN", enuPoints: pts, config: enCfg)
         XCTAssertTrue(enPkg.paceNotes.first?.spokenText.hasPrefix("Left 3") == true)
     }
+
+    func testCompiledRoadSamplesStayAlignedOnTightBend() {
+        // Sharp L-shaped 90° bend where strong Whittaker smoothing would normally cut the corner by > 5 m.
+        var pts: [ENUTrackSample] = []
+        for i in 0...40 {
+            pts.append(ENUTrackSample(s: Double(i) * 2.0, east: 0.0, north: Double(i) * 2.0, up: 100.0))
+        }
+        for i in 1...40 {
+            pts.append(ENUTrackSample(s: 80.0 + Double(i) * 2.0, east: Double(i) * 2.0, north: 80.0, up: 100.0))
+        }
+        let pkg = pipeline.compileENU(name: "Tight Bend", enuPoints: pts, config: .enrichedRoute)
+        XCTAssertFalse(pkg.samples.isEmpty)
+
+        var maxDist = 0.0
+        for sample in pkg.samples {
+            var best = Double.greatestFiniteMagnitude
+            for seg in 0..<(pts.count - 1) {
+                let a = pts[seg]
+                let b = pts[seg + 1]
+                let vx = b.east - a.east
+                let vy = b.north - a.north
+                let lenSq = vx * vx + vy * vy
+                let t = lenSq > 1e-12 ? max(0.0, min(1.0, ((sample.east - a.east) * vx + (sample.north - a.north) * vy) / lenSq)) : 0.0
+                let d = hypot(sample.east - (a.east + t * vx), sample.north - (a.north + t * vy))
+                best = min(best, d)
+            }
+            maxDist = max(maxDist, best)
+        }
+        XCTAssertLessThanOrEqual(maxDist, 1.5, "Compiled RoadSamples must stay snapped within 1.5 m of the real road centerline")
+    }
 }

@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 struct ChronoSegmentsView: View {
     @Bindable var appState: RallyAppState
     @State private var showImporter = false
+    @State private var showSegmentBuilder = false
     @State private var expandedSegmentIds: Set<UUID> = []
     @State private var segmentToDelete: TimedSegmentBundle?
 
@@ -17,15 +18,32 @@ struct ChronoSegmentsView: View {
             List {
                 // Top Action Controls
                 Section {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Button {
+                            showSegmentBuilder = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus.circle.fill")
+                                Text("Créer")
+                            }
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .accessibilityIdentifier("createSegmentMapButton")
+
                         Button {
                             appState.startRecordingSegment()
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 4) {
                                 Image(systemName: "record.circle.fill")
-                                Text("Enregistrer")
+                                Text("Enreg.")
                             }
-                            .font(.subheadline.bold())
+                            .font(.caption.bold())
                             .foregroundStyle(.white)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
@@ -38,11 +56,11 @@ struct ChronoSegmentsView: View {
                         Button {
                             showImporter = true
                         } label: {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 4) {
                                 Image(systemName: "square.and.arrow.down")
                                 Text("Importer")
                             }
-                            .font(.subheadline.bold())
+                            .font(.caption.bold())
                             .foregroundStyle(appState.hudConfig.accentTheme.color)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
@@ -98,6 +116,10 @@ struct ChronoSegmentsView: View {
                 if case .success(let urls) = result, let url = urls.first {
                     appState.importSharedSegment(from: url)
                 }
+            }
+            .sheet(isPresented: $showSegmentBuilder) {
+                SegmentBuilderSheet(appState: appState)
+                    .preferredColorScheme(.dark)
             }
             .confirmationDialog(
                 "Supprimer ce segment et ses chronos ?",

@@ -131,6 +131,7 @@ public final class RallyAppState {
     public var idleRoadSpeedLimitKmh: Int?
     public var routeSpeedCameras: [SpeedCameraAlert] = []
     public var upcomingSpeedCamera: (camera: SpeedCameraAlert, distanceMeters: Double)?
+    public var upcomingCommunityAlert: (alert: UserMapAlert, distanceMeters: Double)?
 
     // MARK: - Simulation & Audio Controls
     public var isSimulatedDrive: Bool = false
@@ -456,10 +457,35 @@ public final class RallyAppState {
                 coordinate: coord,
                 maxSpeedKmh: speedLimitKmh,
                 snappedRouteS: snappedS,
-                label: speedLimitKmh.map { "Radar signalé • \($0) km/h" } ?? "Radar signalé"
+                label: speedLimitKmh.map { "Radar signalé • \($0) km/h" } ?? "Radar signalé",
+                radarTypeLabel: "Radar signalé",
+                sourceName: "Signalé"
             ))
         }
         audioOutput.previewText("Signalement enregistré.")
+    }
+
+    public func confirmUserAlert(id: UUID) {
+        guard let idx = userAlerts.firstIndex(where: { $0.id == id }) else { return }
+        userAlerts[idx].confirmationsCount += 1
+        if let exp = userAlerts[idx].expiresAt {
+            userAlerts[idx].expiresAt = max(exp, Date()).addingTimeInterval(45.0 * 60.0)
+        }
+        if !isUITestMode {
+            userAlertsStore.save(userAlerts)
+        }
+        refreshUpcomingFeatures(atS: currentDistanceS)
+    }
+
+    public func dismissUserAlert(id: UUID) {
+        userAlerts.removeAll { $0.id == id }
+        alertedUserAlertIds.remove(id)
+        if upcomingCommunityAlert?.alert.id == id {
+            upcomingCommunityAlert = nil
+        }
+        if !isUITestMode {
+            userAlertsStore.save(userAlerts)
+        }
     }
 
     public func clearUserAlerts() {
@@ -583,6 +609,7 @@ public final class RallyAppState {
         sampleSpeedLimitsKmh = []
         routeSpeedCameras = []
         upcomingSpeedCamera = nil
+        upcomingCommunityAlert = nil
         trafficStatus = .unknown
         upcomingPaceNote = nil
         distanceToUpcomingNote = nil
@@ -977,7 +1004,9 @@ public final class RallyAppState {
                             coordinate: GeoCoordinate(latitude: demoPt.latitude, longitude: demoPt.longitude),
                             maxSpeedKmh: 70,
                             snappedRouteS: demoPt.s,
-                            label: "Zone radar • 70 km/h"
+                            label: "Radar discriminant • 70 km/h",
+                            radarTypeLabel: "Radar discriminant",
+                            sourceName: "Officiel FR"
                         ),
                     ]
                 }
@@ -1347,6 +1376,95 @@ public final class RallyAppState {
             segmentsStore.save(bundle)
         }
         audioOutput.previewText("Segment enregistré.")
+        return bundle
+    }
+
+    public func previewPlannedRoute(
+        start: RoutePlanStop,
+        detours: [RoutePlanStop] = [],
+        destination: RoutePlanStop,
+        preferSmall: Bool
+    ) async -> PlannedRouteCandidate? {
+        let options = RoutePlanOptions(
+            preferSmallRoads: preferSmall,
+            maxReasonableDetourRatio: 1.30,
+            avoidMotorways: preferSmall,
+            avoidTolls: avoidTolls
+        )
+        if let r = try? await routePlanner.planRoute(start: start, detours: detours, destination: destination, options: options),
+           let best = r.first {
+            return best
+        }
+        if let apple = await planViaAppleMKDirectionsFallback(start: start, detours: detours, destination: destination, options: options),
+           let best = apple.first {
+            return best
+        }
+        return nil
+    }
+
+    public func saveBuiltRoute(name: String, candidate: PlannedRouteCandidate) -> SavedRallyRoute {
+        var cfg = PaceNoteEngineConfig.enrichedRoute
+        cfg.notationSystem = notationSystem
+        cfg.segmentation = hudConfig.callDensity.makeSegmentationConfig()
+        var pkg = PaceNotePipeline().compile(
+            name: name,
+            points: candidate.points,
+            vehicle: selectedVehicle,
+            grip: selectedGrip,
+            config: cfg
+        )
+        pkg.navigationSteps = candidate.navigationSteps
+        pkg.checksum = pkg.computeChecksum()
+
+        let saved = SavedRallyRoute(
+            name: name,
+            package: pkg,
+            estimatedDurationSeconds: candidate.durationSeconds,
+            sinuosityDegPerKm: candidate.sinuosityDegPerKm,
+            isEnrichedOffline: false
+        )
+        savedRoutes.insert(saved, at: 0)
+        if !isUITestMode {
+            savedRoutesStore.save(saved)
+        }
+        return saved
+    }
+
+    public func updateSavedRoutePackage(routeId: UUID, newPackage: EnrichedRoutePackage) {
+        guard let idx = savedRoutes.firstIndex(where: { $0.id == routeId }) else { return }
+        var updated = savedRoutes[idx]
+        var pkg = newPackage
+        pkg.updatedAt = Date()
+        pkg.checksum = pkg.computeChecksum()
+        updated.package = pkg
+        updated.updatedAt = Date()
+        savedRoutes[idx] = updated
+        if !isUITestMode {
+            savedRoutesStore.save(updated)
+        }
+        if activePackage?.id == pkg.id {
+            activePackage = pkg
+            if isNavigating {
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.scheduler.loadRoute(pkg, notationSystem: self.notationSystem)
+                }
+            }
+        }
+    }
+
+    public func createCustomSegment(
+        name: String,
+        coords: [GeoCoordinate],
+        startMode: SegmentStartMode = .flyingStart
+    ) -> TimedSegmentBundle? {
+        guard var bundle = buildSegmentBundle(name: name, coords: coords) else { return nil }
+        bundle.startMode = startMode
+        savedSegments.insert(bundle, at: 0)
+        if !isUITestMode {
+            segmentsStore.save(bundle)
+        }
+        rebuildSegmentEngines()
         return bundle
     }
 
@@ -1835,15 +1953,28 @@ public final class RallyAppState {
             }
         }
 
-        // User-reported alerts (dangers, bumps, custom voice notes) within 450 m ahead
+        // Community alerts (Police / Danger / Bump / Custom Voice Note) ahead
+        let upcomingComm = userAlerts
+            .filter { $0.kind != .radar && !$0.isExpired }
+            .compactMap { alert -> (UserMapAlert, Double)? in
+                guard let alertS = alert.snappedRouteS else { return nil }
+                let dist = alertS - s
+                let maxDist = alert.kind == .police ? 550.0 : 450.0
+                guard dist >= -10.0 && dist <= maxDist else { return nil }
+                return (alert, max(0.0, dist))
+            }
+            .min { $0.1 < $1.1 }
+        upcomingCommunityAlert = upcomingComm
+
         if isNavigating {
-            for alert in userAlerts where alert.kind != .radar && !alertedUserAlertIds.contains(alert.id) {
+            for alert in userAlerts where alert.kind != .radar && !alert.isExpired && !alertedUserAlertIds.contains(alert.id) {
                 guard let alertS = alert.snappedRouteS else { continue }
                 let dist = alertS - s
-                if dist >= 0.0 && dist <= 450.0 {
+                let triggerDist = alert.kind == .police ? 550.0 : 450.0
+                if dist >= 0.0 && dist <= triggerDist {
                     alertedUserAlertIds.insert(alert.id)
                     let announcement = SpokenAnnouncement(
-                        priority: .p1TightCorner,
+                        priority: alert.kind == .police ? .p0Critical : .p1TightCorner,
                         text: alert.spokenText,
                         urgentShortText: alert.spokenText,
                         estimatedDurationSeconds: 2.5,
