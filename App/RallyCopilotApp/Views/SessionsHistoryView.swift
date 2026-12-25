@@ -113,17 +113,13 @@ struct SessionsHistoryView: View {
                         )
                     } else {
                         ForEach(Array(appState.sessions.enumerated()), id: \.element.id) { idx, session in
-                            ZStack {
-                                NavigationLink {
-                                    SessionDetailReplayView(appState: appState, sessionId: session.id)
-                                } label: {
-                                    EmptyView()
-                                }
-                                .opacity(0)
-                                .accessibilityIdentifier("sessionCard_\(idx)")
-
+                            NavigationLink {
+                                SessionDetailReplayView(appState: appState, sessionId: session.id)
+                            } label: {
                                 sessionCard(session)
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("sessionCard_\(idx)")
                             .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
