@@ -1881,7 +1881,7 @@ struct WazeNavigationView: View {
         }()
         return Text(text)
             .font(.system(size: 9, weight: .black).monospacedDigit())
-            .foregroundStyle(color == .white.opacity(0.28) ? .secondary : .black)
+            .foregroundStyle(color == .white.opacity(0.28) ? Color.secondary : Color.black)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(color, in: Capsule())

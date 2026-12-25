@@ -1712,8 +1712,8 @@ public final class RallyAppState {
         let orchestrator = EnrichmentDAGOrchestrator(
             osmProvider: OverpassOSMProvider(cache: sharedEnrichmentCache),
             elevationProvider: CascadingElevationProvider(providers: [
-                IGNGeoplateformeElevationProvider(cache: sharedEnrichmentCache, chunkSize: 120),
-                CopernicusOpenElevationProvider(cache: sharedEnrichmentCache, chunkSize: 100),
+                IGNGeoplateformeElevationProvider(chunkSize: 120, cache: sharedEnrichmentCache),
+                CopernicusOpenElevationProvider(chunkSize: 100, cache: sharedEnrichmentCache),
                 GPXFallbackElevationProvider(),
             ]),
             contextProvider: OpenMeteoContextProvider(cache: sharedEnrichmentCache),
@@ -2530,7 +2530,7 @@ public final class RallyAppState {
         }
         destinationStop = RoutePlanStop(label: "Départ — \(stage.name)", coordinate: stage.startCoordinate)
         detourStops = []
-        await planRoutes(from: origin, to: destinationStop!, detours: [])
+        await planRoute(to: destinationStop!)
         selectedTab = .navigation
         if !plannedCandidates.isEmpty {
             startNavigation(simulated: false)
@@ -2626,14 +2626,20 @@ public final class RallyAppState {
             return track.points.map(\.coordinate)
         }
         if !isUITestMode {
-            let candidates = await routePlanner.planRoutes(
-                from: stage.startCoordinate,
-                to: stage.finishCoordinate,
-                via: stage.waypoints,
-                preferSmallRoads: true,
-                avoidTolls: true
-            )
-            if let best = candidates.first, best.points.count >= 4 {
+            let startStop = RoutePlanStop(label: stage.startName, coordinate: stage.startCoordinate)
+            let detourStopsList = stage.waypoints.enumerated().map { idx, coord in
+                RoutePlanStop(label: "Étape \(idx + 1)", coordinate: coord)
+            }
+            let finishStop = RoutePlanStop(label: stage.finishName, coordinate: stage.finishCoordinate)
+            let opts = RoutePlanOptions(preferSmallRoads: true, avoidTolls: true)
+            if let candidates = try? await routePlanner.planRoute(
+                start: startStop,
+                detours: detourStopsList,
+                destination: finishStop,
+                options: opts
+            ),
+               let best = candidates.first,
+               best.points.count >= 4 {
                 return best.points.map(\.coordinate)
             }
         }

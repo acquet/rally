@@ -285,7 +285,7 @@ private final class BLECentralPump: NSObject, CBCentralManagerDelegate, CBPeriph
             }
         }
         guard let payload = cmd.data(using: .ascii) else { return }
-        let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.writeWithoutResponse) ? .withoutResponse : .write
+        let writeType: CBCharacteristicWriteType = writeChar.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
         peripheral.writeValue(payload, for: writeChar, type: writeType)
     }
 
