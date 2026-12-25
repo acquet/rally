@@ -164,12 +164,13 @@ final class AudioCoDriverTests: XCTestCase {
 
         await scheduler.loadRoute(pkg)
         let t0 = Date(timeIntervalSince1970: 4_000_000)
-        // Approach the turn (distAhead = 52 m -> triggers action turn-by-turn instruction, NOT colliding Grade 1 call!)
+        // At s = 76 m (distAhead = 46 m <= actionDist 49 m at 14 m/s), action turn-by-turn fires
+        // and the colliding Grade 1 pace note at s = 120 m MUST be suppressed!
         let fired = await scheduler.tick(pose: VehiclePoseSnapshot(
             coordinate: origin,
             headingDegrees: 0,
             speedMPS: 14.0,
-            matchedRouteDistanceS: 70.0,
+            matchedRouteDistanceS: 76.0,
             timestamp: t0
         ))
         XCTAssertNotNil(fired)
