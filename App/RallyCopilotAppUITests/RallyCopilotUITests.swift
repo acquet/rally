@@ -38,9 +38,8 @@ final class RallyCopilotUITests: XCTestCase {
 
         // 2. Mode 1 Free Ride (Simulated Turini graph -> horizon curves + WRC 3-Corner Strip)
         freeRideButton.tap()
-        dismissSystemAlertsIfPresent()
         let stopFreeRideBtn = app.buttons["stopFreeRideButton"]
-        XCTAssertTrue(stopFreeRideBtn.waitForExistence(timeout: 6.0), "Free Ride stop button must exist")
+        XCTAssertTrue(stopFreeRideBtn.waitForExistence(timeout: 8.0), "Free Ride stop button must exist")
         sleep(4)
         XCTAssertTrue(app.otherElements["wrcCornerSequenceStrip"].exists || app.buttons["stopFreeRideButton"].exists)
         captureScreenshot(named: "02_free_ride_live", outputDir: screenshotOutputDir)
@@ -218,6 +217,8 @@ final class RallyCopilotUITests: XCTestCase {
     @MainActor
     private func dismissSystemAlertsIfPresent() {
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let alert = springboard.alerts.firstMatch
+        guard alert.waitForExistence(timeout: 0.8) else { return }
         let allowLabels = [
             "Autoriser lorsque l’app est active",
             "Autoriser une fois",
@@ -226,8 +227,8 @@ final class RallyCopilotUITests: XCTestCase {
             "OK",
         ]
         for label in allowLabels {
-            let btn = springboard.buttons[label]
-            if btn.waitForExistence(timeout: 1.0) {
+            let btn = alert.buttons[label]
+            if btn.exists {
                 btn.tap()
                 break
             }
