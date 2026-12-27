@@ -201,16 +201,17 @@ public struct EnrichmentDAGOrchestrator: Sendable {
         emit(.weatherAndSolar, .running, 0.75, "Calcul azimut solaire, ombrage et météo hyperlocale")
 
         // Align forest flags & DSM array with smoothed sample count (usually identical length)
-        let alignedForest = alignBoolArray(forestFlags, toCount: package.samples.count)
-        let alignedDSM = elevResult.surfaceElevations.map { alignOptionalDoubleArray($0, toCount: package.samples.count) }
+        let samplesSnapshot = package.samples
+        let alignedForest = alignBoolArray(forestFlags, toCount: samplesSnapshot.count)
+        let alignedDSM = elevResult.surfaceElevations.map { alignOptionalDoubleArray($0, toCount: samplesSnapshot.count) }
 
         async let contextTask = contextProvider.enrich(
-            samples: package.samples,
+            samples: samplesSnapshot,
             forestShadedFlags: alignedForest,
             plannedDriveDate: plannedDriveDate
         )
         let losResult = LineOfSightAnalyzer.analyze(
-            samples: package.samples,
+            samples: samplesSnapshot,
             paceNotes: package.paceNotes,
             speedProfile: package.speedProfile,
             dsmElevations: alignedDSM,
