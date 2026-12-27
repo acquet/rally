@@ -38,7 +38,7 @@ struct RallyDiscoveryView: View {
     )
 
     private var userCoord: GeoCoordinate? {
-        appState.displayCoordinate ?? appState.currentCoordinate
+        appState.coarseUserCoordinate ?? appState.displayCoordinate ?? appState.currentCoordinate
     }
 
     private var filteredStages: [RallyStageEntry] {
@@ -422,16 +422,18 @@ struct RallyDiscoveryView: View {
                     .buttonStyle(.plain)
                 }
 
-                Annotation("", coordinate: CLLocationCoordinate2D(latitude: stage.finishCoordinate.latitude, longitude: stage.finishCoordinate.longitude)) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 16, height: 16)
-                        Image(systemName: "flag.checkered")
-                            .font(.system(size: 8, weight: .black))
-                            .foregroundStyle(.white)
+                if filteredStages.count <= 25 {
+                    Annotation("", coordinate: CLLocationCoordinate2D(latitude: stage.finishCoordinate.latitude, longitude: stage.finishCoordinate.longitude)) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 16, height: 16)
+                            Image(systemName: "flag.checkered")
+                                .font(.system(size: 8, weight: .black))
+                                .foregroundStyle(.white)
+                        }
+                        .overlay(Circle().stroke(.white, lineWidth: 1))
                     }
-                    .overlay(Circle().stroke(.white, lineWidth: 1))
                 }
             }
         }
@@ -695,7 +697,7 @@ struct RallyStageDetailSheet: View {
                                 .padding(.vertical, 1)
                                 .background((entry.isOfficialArchive ? Color.yellow : Color.cyan).opacity(0.16), in: Capsule())
                         }
-                        Text("\(entry.car) • \(entry.year)")
+                        Text("\(entry.car) • \(String(entry.year))")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)

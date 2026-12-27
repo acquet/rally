@@ -58,37 +58,9 @@ struct SessionsHistoryView: View {
     var body: some View {
         NavigationStack {
             List {
-                // Fitbit / BLE Sensor Quick Status Card
+                // Fitbit / BLE Sensor Quick Status Card (isolated so live BPM never churns the whole List!)
                 Section {
-                    Button {
-                        appState.showSensorsSheet = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            ZStack {
-                                Circle()
-                                    .fill((appState.wearableManager.connectionState.isConnected ? Color.green : Color.red).opacity(0.18))
-                                    .frame(width: 40, height: 40)
-                                Image(systemName: "heart.fill")
-                                    .foregroundStyle(appState.wearableManager.connectionState.isConnected ? .green : .red)
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(appState.wearableManager.connectionState.isConnected ? "Capteur connecté" : "Connecter Fitbit / Capteur BLE")
-                                    .font(.subheadline.bold())
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                Text(appState.currentBPM.map { "\($0) BPM en direct • \(appState.currentHeartRateZone?.labelFR ?? "")" } ?? "BPM live, GPS externe 25 Hz & import TCX")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.bold())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("sessionsConnectSensorButton")
+                    FitbitLiveStatusCard(appState: appState)
                 }
 
                 // Start/Stop Free Session & Import Controls
@@ -410,7 +382,45 @@ struct SessionsHistoryView: View {
     }()
 }
 
-// MARK: - Lightweight Speed-Colored Route Canvas (Zero MapKit List Overhead)
+// MARK: - Isolated Fitbit Live Status Card (Prevents 10 Hz BPM invalidating History List)
+
+private struct FitbitLiveStatusCard: View {
+    let appState: RallyAppState
+
+    var body: some View {
+        Button {
+            appState.showSensorsSheet = true
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill((appState.wearableManager.connectionState.isConnected ? Color.green : Color.red).opacity(0.18))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "heart.fill")
+                        .foregroundStyle(appState.wearableManager.connectionState.isConnected ? .green : .red)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(appState.wearableManager.connectionState.isConnected ? "Capteur connecté" : "Connecter Fitbit / Capteur BLE")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(appState.currentBPM.map { "\($0) BPM en direct • \(appState.currentHeartRateZone?.labelFR ?? "")" } ?? "BPM live, GPS externe 25 Hz & import TCX")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("sessionsConnectSensorButton")
+    }
+}
+
+// MARK: - Lightweight Speed-Colored Route Canvas (Batched 3-Path GPU Draw, Downsampled)
 
 private struct SessionMiniRouteCanvas: View {
     let samples: [DriveSessionSample]
@@ -418,11 +428,24 @@ private struct SessionMiniRouteCanvas: View {
     var body: some View {
         Canvas { ctx, size in
             guard samples.count >= 2 else { return }
+            let strideStep = max(1, samples.count / 70)
+            var reduced: [DriveSessionSample] = []
+            reduced.reserveCapacity(min(samples.count, 72))
+            var idx = 0
+            while idx < samples.count {
+                reduced.append(samples[idx])
+                idx += strideStep
+            }
+            if let last = samples.last, (samples.count - 1) % strideStep != 0 {
+                reduced.append(last)
+            }
+            guard reduced.count >= 2 else { return }
+
             let pad: CGFloat = 12
             var minLat = Double.greatestFiniteMagnitude, maxLat = -Double.greatestFiniteMagnitude
             var minLon = Double.greatestFiniteMagnitude, maxLon = -Double.greatestFiniteMagnitude
             var maxSpd = 20.0
-            for s in samples {
+            for s in reduced {
                 minLat = min(minLat, s.latitude); maxLat = max(maxLat, s.latitude)
                 minLon = min(minLon, s.longitude); maxLon = max(maxLon, s.longitude)
                 maxSpd = max(maxSpd, s.speedKmh)
@@ -442,25 +465,36 @@ private struct SessionMiniRouteCanvas: View {
                 )
             }
 
-            for i in 1..<samples.count {
-                let p0 = point(for: samples[i - 1])
-                let p1 = point(for: samples[i])
-                var path = Path()
-                path.move(to: p0)
-                path.addLine(to: p1)
-                let ratio = min(1.0, max(0.0, samples[i].speedKmh / maxSpd))
-                let color: Color = ratio > 0.72 ? .orange : (ratio > 0.42 ? .green : .cyan)
-                ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round))
+            var cyanPath = Path()
+            var greenPath = Path()
+            var orangePath = Path()
+
+            var prevPt = point(for: reduced[0])
+            for i in 1..<reduced.count {
+                let nextPt = point(for: reduced[i])
+                let ratio = min(1.0, max(0.0, reduced[i].speedKmh / maxSpd))
+                if ratio > 0.72 {
+                    orangePath.move(to: prevPt)
+                    orangePath.addLine(to: nextPt)
+                } else if ratio > 0.42 {
+                    greenPath.move(to: prevPt)
+                    greenPath.addLine(to: nextPt)
+                } else {
+                    cyanPath.move(to: prevPt)
+                    cyanPath.addLine(to: nextPt)
+                }
+                prevPt = nextPt
             }
 
-            if let first = samples.first {
-                let pt = point(for: first)
-                ctx.fill(Path(ellipseIn: CGRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8)), with: .color(.green))
-            }
-            if let last = samples.last {
-                let pt = point(for: last)
-                ctx.fill(Path(ellipseIn: CGRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8)), with: .color(.red))
-            }
+            let style = StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round)
+            ctx.stroke(cyanPath, with: .color(.cyan), style: style)
+            ctx.stroke(greenPath, with: .color(.green), style: style)
+            ctx.stroke(orangePath, with: .color(.orange), style: style)
+
+            let startPt = point(for: reduced[0])
+            ctx.fill(Path(ellipseIn: CGRect(x: startPt.x - 4, y: startPt.y - 4, width: 8, height: 8)), with: .color(.green))
+            let endPt = point(for: reduced[reduced.count - 1])
+            ctx.fill(Path(ellipseIn: CGRect(x: endPt.x - 4, y: endPt.y - 4, width: 8, height: 8)), with: .color(.red))
         }
     }
 }

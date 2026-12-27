@@ -52,12 +52,29 @@ public struct ActiveNavigationSnapshot: Codable, Sendable {
 /// Lightweight atomic persistence store in `Application Support/RallyCopilot/active_nav_session.json`.
 public final class NavigationSessionStore: Sendable {
     private let fileURL: URL
+    private let ioQueue = DispatchQueue(label: "com.rallycopilot.navsession.io", qos: .utility)
 
     public init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let dir = base.appendingPathComponent("RallyCopilot", isDirectory: true)
         self.fileURL = dir.appendingPathComponent("active_nav_session.json")
+    }
+
+    public func saveAsync(_ snapshot: ActiveNavigationSnapshot) {
+        let url = fileURL
+        let dir = url.deletingLastPathComponent()
+        ioQueue.async {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                let data = try encoder.encode(snapshot)
+                try data.write(to: url, options: .atomic)
+            } catch {
+                // Non-fatal; active navigation continues in memory.
+            }
+        }
     }
 
     public func save(_ snapshot: ActiveNavigationSnapshot) {

@@ -28,6 +28,9 @@ public final class PlaceSearchService: NSObject, MKLocalSearchCompleterDelegate 
     @ObservationIgnored
     private let completer = MKLocalSearchCompleter()
 
+    @ObservationIgnored
+    private var lastRegionCenter: GeoCoordinate?
+
     public var query: String = "" {
         didSet {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -54,6 +57,10 @@ public final class PlaceSearchService: NSObject, MKLocalSearchCompleterDelegate 
     }
 
     public func updateRegion(around center: GeoCoordinate) {
+        if let last = lastRegionCenter, GeoMath.haversineDistance(from: last, to: center) < 1_500.0 {
+            return
+        }
+        lastRegionCenter = center
         completer.region = MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: center.latitude, longitude: center.longitude),
             latitudinalMeters: 120_000,

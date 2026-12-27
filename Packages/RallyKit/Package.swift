@@ -87,5 +87,17 @@ let package = Package(
             name: "RecceIMUTests",
             dependencies: ["CoreGeo", "RecceIMU"]
         ),
+        .testTarget(
+            name: "PerformanceBenchmarks",
+            dependencies: [
+                "CoreGeo",
+                "PaceNoteEngine",
+                "Enrichment",
+                "SensorFusion",
+                "AudioCoDriver",
+                "Telemetry",
+                "RecceIMU",
+            ]
+        ),
     ]
 )

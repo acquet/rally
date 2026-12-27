@@ -79,17 +79,22 @@ public struct RouteMapMatcher: Sendable {
             var localBestScore = -Double.greatestFiniteMagnitude
             var localBestLateral = Double.greatestFiniteMagnitude
 
+            let invTwoSigmaDistSq = 1.0 / (2.0 * sigmaDist * sigmaDist)
+            let invTwoSigmaHdgSq = 1.0 / (2.0 * sigmaHeading * sigmaHeading)
+
             for i in lo...hi {
                 let s = samples[i]
-                let dist = hypot(enu.east - s.east, enu.north - s.north)
-                if dist > 180.0 && localBestScore > -1e8 { continue }
+                let de = enu.east - s.east
+                let dn = enu.north - s.north
+                let distSq = de * de + dn * dn
+                if distSq > 32_400.0 && localBestScore > -1e8 { continue }
 
                 var dHdg = (pose.headingDegrees - s.headingDegrees).truncatingRemainder(dividingBy: 360.0)
                 if dHdg > 180.0 { dHdg -= 360.0 }
                 if dHdg < -180.0 { dHdg += 360.0 }
 
-                let emissionSpatial = -(dist * dist) / (2.0 * sigmaDist * sigmaDist)
-                let emissionHeading = pose.speedMPS >= 2.0 ? -(dHdg * dHdg) / (2.0 * sigmaHeading * sigmaHeading) : 0.0
+                let emissionSpatial = -distSq * invTwoSigmaDistSq
+                let emissionHeading = pose.speedMPS >= 2.0 ? -(dHdg * dHdg) * invTwoSigmaHdgSq : 0.0
 
                 let transition: Double
                 if let expS = expectedAdvance {
@@ -104,7 +109,7 @@ public struct RouteMapMatcher: Sendable {
                 if score > localBestScore {
                     localBestScore = score
                     localBestIdx = i
-                    localBestLateral = dist
+                    localBestLateral = distSq.squareRoot()
                 }
             }
             return (localBestIdx, localBestScore, localBestLateral)
@@ -510,9 +515,29 @@ public struct FreeRideEngine: Sendable {
         var currentEndNode = matched.reversed ? matched.edge.startNodeId : matched.edge.endNodeId
         var currentHeading = headingAtEnd(of: startCoords)
 
+        // Build O(1) adjacency lookup once per horizon traversal for large graphs
+        var visitedEdgeSet: Set<String> = [matched.edge.id]
+        let adjacency: [String: [(edge: RoadGraphEdge, reversed: Bool)]]? = {
+            guard graph.edges.count > 8 else { return nil }
+            var map: [String: [(edge: RoadGraphEdge, reversed: Bool)]] = [:]
+            map.reserveCapacity(graph.edges.count * 2)
+            for edge in graph.edges {
+                map[edge.startNodeId, default: []].append((edge, false))
+                if !edge.isOneWay {
+                    map[edge.endNodeId, default: []].append((edge, true))
+                }
+            }
+            return map
+        }()
+
         while totalDist < horizonMeters {
-            let candidates = graph.outgoingCandidates(fromNodeId: currentEndNode, excludingEdgeId: currentEdge.id)
-                .filter { !visitedEdgeIds.contains($0.edge.id) }
+            let rawCandidates: [(edge: RoadGraphEdge, reversed: Bool)]
+            if let adj = adjacency {
+                rawCandidates = adj[currentEndNode] ?? []
+            } else {
+                rawCandidates = graph.outgoingCandidates(fromNodeId: currentEndNode, excludingEdgeId: currentEdge.id)
+            }
+            let candidates = rawCandidates.filter { $0.edge.id != currentEdge.id && !visitedEdgeSet.contains($0.edge.id) }
             guard !candidates.isEmpty else { break }
 
             // Score each candidate branch
@@ -552,6 +577,7 @@ public struct FreeRideEngine: Sendable {
             }
 
             visitedEdgeIds.append(chosen.edge.id)
+            visitedEdgeSet.insert(chosen.edge.id)
             let nextCoords = chosen.reversed ? Array(chosen.edge.coordinates.reversed()) : chosen.edge.coordinates
             for pt in nextCoords.dropFirst() {
                 if let prev = pathPoints.last {
@@ -630,80 +656,106 @@ public struct FreeRideEngine: Sendable {
         preferMainRoadClass: Bool
     ) -> EdgeProjectionMatch? {
         guard !graph.edges.isEmpty else { return nil }
-        let proj = LocalENUProjection(origin: pose.coordinate)
-        let originAlt = pose.coordinate.altitude ?? 0.0
+        let originLat = pose.coordinate.latitude
+        let originLon = pose.coordinate.longitude
+        let metersPerDegLat = 111_132.92
+        let metersPerDegLon = 111_412.84 * max(0.15, cos(originLat * .pi / 180.0))
+        let latMargin = (maxDistanceMeters + 25.0) / metersPerDegLat
+        let lonMargin = (maxDistanceMeters + 25.0) / metersPerDegLon
+        let minLat = originLat - latMargin
+        let maxLat = originLat + latMargin
+        let minLon = originLon - lonMargin
+        let maxLon = originLon + lonMargin
+        let maxDistSq = maxDistanceMeters * maxDistanceMeters
+        let isMoving = pose.speedMPS >= 2.2
+        let headingWeight = isMoving ? 0.30 : 0.08
 
-        var bestMatch: EdgeProjectionMatch?
+        var bestCandidate: (
+            edge: RoadGraphEdge,
+            reversed: Bool,
+            nextVertexIndex: Int,
+            pe: Double,
+            pn: Double,
+            heading: Double,
+            dist: Double,
+            fallbackAlt: Double?
+        )?
         var bestCost = Double.greatestFiniteMagnitude
 
         for edge in graph.edges where edge.coordinates.count >= 2 {
-            let n = edge.coordinates.count
-            let enuPts = edge.coordinates.map { proj.toENU($0) }
+            let coords = edge.coordinates
+            let n = coords.count
             let continuityBonus = (edge.id == preferredEdgeId) ? 8.0 : 0.0
             let roadClassBonus = preferMainRoadClass ? Double(edge.roadClass.rawValue) * 1.2 : 0.0
+            let isService = (edge.roadClass == .serviceOrParking)
 
             for i in 0..<(n - 1) {
-                let a = enuPts[i]
-                let b = enuPts[i + 1]
-                let vx = b.east - a.east
-                let vy = b.north - a.north
+                let a = coords[i]
+                let b = coords[i + 1]
+
+                // Fast scalar AABB reject before any projection math or heap allocations
+                if (a.latitude < minLat && b.latitude < minLat)
+                    || (a.latitude > maxLat && b.latitude > maxLat)
+                    || (a.longitude < minLon && b.longitude < minLon)
+                    || (a.longitude > maxLon && b.longitude > maxLon) {
+                    continue
+                }
+
+                let ae = (a.longitude - originLon) * metersPerDegLon
+                let an = (a.latitude - originLat) * metersPerDegLat
+                let be = (b.longitude - originLon) * metersPerDegLon
+                let bn = (b.latitude - originLat) * metersPerDegLat
+                let vx = be - ae
+                let vy = bn - an
                 let lenSq = vx * vx + vy * vy
                 guard lenSq > 1e-6 else { continue }
 
-                let t = max(0.0, min(1.0, (-a.east * vx + -a.north * vy) / lenSq))
-                let pe = a.east + t * vx
-                let pn = a.north + t * vy
-                let d = hypot(pe, pn)
-                guard d <= maxDistanceMeters else { continue }
+                let t = max(0.0, min(1.0, (-ae * vx - an * vy) / lenSq))
+                let pe = ae + t * vx
+                let pn = an + t * vy
+                let dSq = pe * pe + pn * pn
+                guard dSq <= maxDistSq else { continue }
 
-                let parkingPenalty = (edge.roadClass == .serviceOrParking && d >= 12.0) ? 12.0 : 0.0
+                let d = dSq.squareRoot()
+                let parkingPenalty = (isService && d >= 12.0) ? 12.0 : 0.0
                 let segHdgFwd = GeoMath.compassHeadingDegrees(eastDelta: vx, northDelta: vy)
                 let segHdgRev = (segHdgFwd + 180.0).truncatingRemainder(dividingBy: 360.0)
                 let diffFwd = angularDiffDegrees(pose.headingDegrees, segHdgFwd)
                 let diffRev = angularDiffDegrees(pose.headingDegrees, segHdgRev)
 
-                let snappedGeo = proj.toGeodetic(ENUCoordinate(east: pe, north: pn, up: originAlt - originAlt))
-                let geoWithAlt = GeoCoordinate(
-                    latitude: snappedGeo.latitude,
-                    longitude: snappedGeo.longitude,
-                    altitude: pose.coordinate.altitude ?? edge.coordinates[i].altitude
-                )
-
-                if !(pose.speedMPS >= 2.2 && diffFwd > 85.0 && d >= 10.0) {
-                    let hPen = pose.speedMPS >= 2.2 ? diffFwd * 0.30 : diffFwd * 0.08
-                    let costFwd = d + hPen + parkingPenalty - continuityBonus - roadClassBonus
+                if !(isMoving && diffFwd > 85.0 && d >= 10.0) {
+                    let costFwd = d + diffFwd * headingWeight + parkingPenalty - continuityBonus - roadClassBonus
                     if costFwd < bestCost {
                         bestCost = costFwd
-                        bestMatch = EdgeProjectionMatch(
-                            edge: edge,
-                            reversed: false,
-                            nextVertexIndex: i + 1,
-                            snappedCoordinate: geoWithAlt,
-                            snappedHeadingDegrees: segHdgFwd,
-                            lateralOffsetMeters: d
-                        )
+                        bestCandidate = (edge, false, i + 1, pe, pn, segHdgFwd, d, a.altitude)
                     }
                 }
 
-                if !edge.isOneWay && !(pose.speedMPS >= 2.2 && diffRev > 85.0 && d >= 10.0) {
-                    let hPen = pose.speedMPS >= 2.2 ? diffRev * 0.30 : diffRev * 0.08
-                    let costRev = d + hPen + parkingPenalty - continuityBonus - roadClassBonus
+                if !edge.isOneWay && !(isMoving && diffRev > 85.0 && d >= 10.0) {
+                    let costRev = d + diffRev * headingWeight + parkingPenalty - continuityBonus - roadClassBonus
                     if costRev < bestCost {
                         bestCost = costRev
-                        bestMatch = EdgeProjectionMatch(
-                            edge: edge,
-                            reversed: true,
-                            nextVertexIndex: (n - 1) - i,
-                            snappedCoordinate: geoWithAlt,
-                            snappedHeadingDegrees: segHdgRev,
-                            lateralOffsetMeters: d
-                        )
+                        bestCandidate = (edge, true, (n - 1) - i, pe, pn, segHdgRev, d, a.altitude)
                     }
                 }
             }
         }
 
-        return bestMatch
+        guard let win = bestCandidate else { return nil }
+        let proj = LocalENUProjection(origin: pose.coordinate)
+        let snappedGeo = proj.toGeodetic(ENUCoordinate(east: win.pe, north: win.pn, up: 0.0))
+        return EdgeProjectionMatch(
+            edge: win.edge,
+            reversed: win.reversed,
+            nextVertexIndex: win.nextVertexIndex,
+            snappedCoordinate: GeoCoordinate(
+                latitude: snappedGeo.latitude,
+                longitude: snappedGeo.longitude,
+                altitude: pose.coordinate.altitude ?? win.fallbackAlt
+            ),
+            snappedHeadingDegrees: win.heading,
+            lateralOffsetMeters: win.dist
+        )
     }
 
     private func headingAtStart(of coords: [GeoCoordinate]) -> Double {

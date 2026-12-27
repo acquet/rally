@@ -84,6 +84,7 @@ public struct ShareableSegmentDocument: Transferable, Sendable {
 
 public final class SegmentsStore: @unchecked Sendable {
     private let directoryURL: URL
+    private let ioQueue = DispatchQueue(label: "com.rallycopilot.segments.io", qos: .utility)
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
@@ -124,15 +125,22 @@ public final class SegmentsStore: @unchecked Sendable {
     }
 
     public func save(_ bundle: TimedSegmentBundle) {
-        let fileURL = directoryURL.appendingPathComponent("\(bundle.segment.id.uuidString).json")
-        guard let data = try? encoder.encode(bundle) else { return }
-        try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-        try? data.write(to: fileURL, options: [.atomic])
+        let dir = directoryURL
+        let fileURL = dir.appendingPathComponent("\(bundle.segment.id.uuidString).json")
+        ioQueue.async {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(bundle) else { return }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: fileURL, options: [.atomic])
+        }
     }
 
     public func delete(id: UUID) {
         let fileURL = directoryURL.appendingPathComponent("\(id.uuidString).json")
-        try? FileManager.default.removeItem(at: fileURL)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
     }
 
     public func encodeShareDocument(for bundle: TimedSegmentBundle, includePBRun: Bool = true) -> ShareableSegmentDocument? {

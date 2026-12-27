@@ -32,6 +32,15 @@ struct SessionDetailReplayView: View {
     @State private var showEditSheet: Bool = false
     @State private var editedTitle: String = ""
     @State private var editedNotes: String = ""
+    @State private var cachedHeatmapRuns: [HeatmapPolylineRun] = []
+    @State private var cachedChartSamples: [DriveSessionSample] = []
+    @State private var cachedCompareChartSamples: [DriveSessionSample] = []
+
+    private struct HeatmapPolylineRun: Identifiable {
+        let id: Int
+        let color: Color
+        let coordinates: [CLLocationCoordinate2D]
+    }
 
     private var session: DriveSessionRecord? {
         appState.sessions.first(where: { $0.id == sessionId })
@@ -204,6 +213,17 @@ struct SessionDetailReplayView: View {
                 }
                 .onAppear {
                     fitCamera(to: session.samples)
+                    rebuildCachedVisualizationData(for: session, compared: comparedSession)
+                }
+                .onChange(of: selectedMetric) { _, _ in
+                    rebuildHeatmapRuns(for: session)
+                }
+                .onChange(of: sessionId) { _, _ in
+                    fitCamera(to: session.samples)
+                    rebuildCachedVisualizationData(for: session, compared: comparedSession)
+                }
+                .onChange(of: compareSessionId) { _, _ in
+                    cachedCompareChartSamples = comparedSession.map { Self.downsampleSamples($0.samples, maxPoints: 180) } ?? []
                 }
                 .task(id: isPlaying) {
                     guard isPlaying, let s = self.session, s.samples.count > 1 else { return }
@@ -234,21 +254,11 @@ struct SessionDetailReplayView: View {
     }
 
     private func heatmapMap(for session: DriveSessionRecord) -> some View {
-        let maxSpeed = max(20.0, session.maxSpeedKmh)
-        let maxG = max(0.6, session.maxCombinedG)
-        let maxBPM = Double(max(120, session.maxBPM ?? 160))
-
-        return Map(position: $cameraPosition) {
-            if session.samples.count >= 2 {
-                ForEach(1..<session.samples.count, id: \.self) { i in
-                    let p0 = session.samples[i - 1]
-                    let p1 = session.samples[i]
-                    let segColor = heatColor(for: p1, maxSpeed: maxSpeed, maxG: maxG, maxBPM: maxBPM)
-                    MapPolyline(coordinates: [
-                        CLLocationCoordinate2D(latitude: p0.latitude, longitude: p0.longitude),
-                        CLLocationCoordinate2D(latitude: p1.latitude, longitude: p1.longitude),
-                    ])
-                    .stroke(segColor, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+        Map(position: $cameraPosition) {
+            if !cachedHeatmapRuns.isEmpty {
+                ForEach(cachedHeatmapRuns) { run in
+                    MapPolyline(coordinates: run.coordinates)
+                        .stroke(run.color, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
                 }
             }
 
@@ -421,7 +431,7 @@ struct SessionDetailReplayView: View {
             .pickerStyle(.segmented)
 
             Chart {
-                ForEach(session.samples) { sample in
+                ForEach(cachedChartSamples.isEmpty ? session.samples : cachedChartSamples) { sample in
                     if let val = metricValue(for: sample, metric: selectedMetric) {
                         AreaMark(
                             x: .value("Distance", sample.distanceMeters / 1000.0),
@@ -440,7 +450,7 @@ struct SessionDetailReplayView: View {
                 }
 
                 if let cmp {
-                    ForEach(cmp.samples) { sample in
+                    ForEach(cachedCompareChartSamples.isEmpty ? cmp.samples : cachedCompareChartSamples) { sample in
                         if let val = metricValue(for: sample, metric: selectedMetric) {
                             LineMark(
                                 x: .value("Distance", sample.distanceMeters / 1000.0),
@@ -664,9 +674,82 @@ struct SessionDetailReplayView: View {
         return .green
     }
 
+    private func rebuildCachedVisualizationData(for session: DriveSessionRecord, compared cmp: DriveSessionRecord?) {
+        cachedChartSamples = Self.downsampleSamples(session.samples, maxPoints: 180)
+        cachedCompareChartSamples = cmp.map { Self.downsampleSamples($0.samples, maxPoints: 180) } ?? []
+        rebuildHeatmapRuns(for: session)
+    }
+
+    private func rebuildHeatmapRuns(for session: DriveSessionRecord) {
+        let reduced = Self.downsampleSamples(session.samples, maxPoints: 160)
+        guard reduced.count >= 2 else {
+            cachedHeatmapRuns = []
+            return
+        }
+        let maxSpeed = max(20.0, session.maxSpeedKmh)
+        let maxG = max(0.6, session.maxCombinedG)
+        let maxBPM = Double(max(120, session.maxBPM ?? 160))
+
+        var runs: [HeatmapPolylineRun] = []
+        var currentColor = heatColor(for: reduced[1], maxSpeed: maxSpeed, maxG: maxG, maxBPM: maxBPM)
+        var currentCoords: [CLLocationCoordinate2D] = [
+            CLLocationCoordinate2D(latitude: reduced[0].latitude, longitude: reduced[0].longitude),
+            CLLocationCoordinate2D(latitude: reduced[1].latitude, longitude: reduced[1].longitude),
+        ]
+        var nextId = 0
+
+        for i in 2..<reduced.count {
+            let p = reduced[i]
+            let c = heatColor(for: p, maxSpeed: maxSpeed, maxG: maxG, maxBPM: maxBPM)
+            let coord = CLLocationCoordinate2D(latitude: p.latitude, longitude: p.longitude)
+            if c == currentColor {
+                currentCoords.append(coord)
+            } else {
+                runs.append(HeatmapPolylineRun(id: nextId, color: currentColor, coordinates: currentCoords))
+                nextId += 1
+                let prevCoord = currentCoords[currentCoords.count - 1]
+                currentColor = c
+                currentCoords = [prevCoord, coord]
+            }
+        }
+        if currentCoords.count >= 2 {
+            runs.append(HeatmapPolylineRun(id: nextId, color: currentColor, coordinates: currentCoords))
+        }
+        cachedHeatmapRuns = runs
+    }
+
+    private static func downsampleSamples(_ samples: [DriveSessionSample], maxPoints: Int) -> [DriveSessionSample] {
+        guard samples.count > maxPoints, maxPoints >= 4 else { return samples }
+        let stride = max(1, samples.count / maxPoints)
+        var out: [DriveSessionSample] = []
+        out.reserveCapacity(maxPoints + 4)
+        var i = 0
+        while i < samples.count {
+            out.append(samples[i])
+            i += stride
+        }
+        if let last = samples.last, out.last?.id != last.id {
+            out.append(last)
+        }
+        return out
+    }
+
     private func nearestSample(atDistanceMeters d: Double, in samples: [DriveSessionSample]) -> DriveSessionSample? {
         guard !samples.isEmpty else { return nil }
-        return samples.min(by: { abs($0.distanceMeters - d) < abs($1.distanceMeters - d) })
+        var lo = 0
+        var hi = samples.count - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if samples[mid].distanceMeters < d {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo > 0 && abs(samples[lo - 1].distanceMeters - d) < abs(samples[lo].distanceMeters - d) {
+            return samples[lo - 1]
+        }
+        return samples[lo]
     }
 
     private func fitCamera(to samples: [DriveSessionSample]) {

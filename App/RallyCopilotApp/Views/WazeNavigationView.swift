@@ -23,10 +23,7 @@ struct WazeNavigationView: View {
     @State private var mapCameraHeading: Double = 0.0
     @State private var recenterNonce: Int = 0
     @State private var hasPerformedInitialCenter: Bool = false
-    @State private var smoothedCarCoordinate: GeoCoordinate?
-    @State private var smoothedHeadingDegrees: Double = 0.0
-    @State private var lastAppliedCamCoord: GeoCoordinate?
-    @State private var lastAppliedCamHeading: Double = -999.0
+    @State private var cameraSmoother = CameraSmootherBox()
     @State private var showSaveSegmentAlert: Bool = false
     @State private var newSegmentName: String = ""
     @State private var savedRouteToast: Bool = false
@@ -36,22 +33,6 @@ struct WazeNavigationView: View {
         appState.hudConfig.isPureOLEDMode ? .black : .black.opacity(appState.hudConfig.cardOpacity.value)
     }
     private var cardStrokeWidth: CGFloat { appState.hudConfig.isPureOLEDMode ? 1.4 : 1.0 }
-
-    private var resolvedMapStyle: MapStyle {
-        let traffic = appState.showTraffic
-        switch appState.hudConfig.mapTemplate {
-        case .standard3D:
-            return .standard(elevation: .realistic, emphasis: .muted, pointsOfInterest: .excludingAll, showsTraffic: traffic)
-        case .standardFlat:
-            return .standard(elevation: .flat, emphasis: .automatic, pointsOfInterest: .including([.gasStation, .parking]), showsTraffic: traffic)
-        case .standardDetailed:
-            return .standard(elevation: .realistic, emphasis: .automatic, pointsOfInterest: .all, showsTraffic: traffic)
-        case .hybridSatellite:
-            return .hybrid(elevation: .realistic, pointsOfInterest: .excludingAll, showsTraffic: traffic)
-        case .imageryPure:
-            return .imagery(elevation: .realistic)
-        }
-    }
 
     private var activeCarCoordinate: GeoCoordinate? {
         appState.displayCoordinate ?? appState.currentCoordinate
@@ -73,8 +54,24 @@ struct WazeNavigationView: View {
 
     var body: some View {
         ZStack {
-            navigationMap
-                .ignoresSafeArea()
+            NavigationMapLayer(
+                appState: appState,
+                cameraPosition: $cameraPosition,
+                isHeadingUpLocked: isHeadingUpLocked,
+                arrowRotationDegrees: arrowRotationDegrees,
+                onPickerCenterChange: { center in
+                    mapCenterCoordinate = center
+                },
+                onCameraHeadingChange: { heading in
+                    if abs(heading - mapCameraHeading) >= 1.5 {
+                        mapCameraHeading = heading
+                    }
+                },
+                onUserDetach: {
+                    detachFromUserGesture()
+                }
+            )
+            .ignoresSafeArea()
 
             // Crosshair overlay in map destination picker mode
             if appState.navigationPhase == .pickingOnMap {
@@ -146,7 +143,7 @@ struct WazeNavigationView: View {
             guard isHeadingUpLocked else { return }
             while !Task.isCancelled && isHeadingUpLocked {
                 tickSmoothedCamera()
-                try? await Task.sleep(nanoseconds: 50_000_000) // ~20 fps matching EKF smoothly
+                try? await Task.sleep(nanoseconds: 66_000_000) // ~15 Hz with linear MapKit interpolation -> silky 60/120 fps
             }
         }
         .onChange(of: appState.displayCoordinate) { _, newCoord in
@@ -202,290 +199,8 @@ struct WazeNavigationView: View {
         }
     }
 
-    // MARK: - Full-Screen Interactive Map
-
-    private var navigationMap: some View {
-        Map(position: $cameraPosition) {
-            if !appState.isSimulatedDrive && activeCarCoordinate == nil {
-                UserAnnotation()
-            }
-
-            // Free Ride Live Forward Horizon & Severity-Colored Curves (precomputed at ~1 Hz)
-            if appState.navigationPhase == .freeRide {
-                ForEach(Array(appState.freeRideRouteChunks.enumerated()), id: \.offset) { _, chunk in
-                    if chunk.count >= 2 {
-                        MapPolyline(coordinates: chunk)
-                            .stroke(
-                                accentColor.opacity(0.82),
-                                style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
-                            )
-                    }
-                }
-                if appState.hudConfig.showCornerSeverityColors {
-                    ForEach(appState.freeRideCornerOverlays) { overlay in
-                        if overlay.coordinates.count >= 2 {
-                            MapPolyline(coordinates: overlay.coordinates)
-                                .stroke(
-                                    RallyTheme.color(for: overlay.severity),
-                                    style: StrokeStyle(lineWidth: 7.5, lineCap: .round, lineJoin: .round)
-                                )
-                        }
-                    }
-                }
-            }
-
-            // Active Route Polyline & Severity-Colored Corners (precomputed once / windowed every 140 m!)
-            if (appState.navigationPhase == .previewingRoute || appState.navigationPhase == .navigating),
-               let pkg = appState.activePackage, pkg.samples.count >= 2 {
-                let chunks = appState.navigationPhase == .navigating
-                    ? appState.visibleNavRouteChunks
-                    : appState.previewRouteChunks
-                ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
-                    if chunk.count >= 2 {
-                        MapPolyline(coordinates: chunk)
-                            .stroke(
-                                accentColor.opacity(0.75),
-                                style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
-                            )
-                    }
-                }
-
-                if appState.hudConfig.showCornerSeverityColors {
-                    let overlays = appState.navigationPhase == .navigating
-                        ? appState.visibleNavCornerOverlays
-                        : appState.allRouteCornerOverlays
-                    ForEach(overlays) { overlay in
-                        if overlay.coordinates.count >= 2 {
-                            MapPolyline(coordinates: overlay.coordinates)
-                                .stroke(
-                                    RallyTheme.color(for: overlay.severity),
-                                    style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round)
-                                )
-                        }
-                    }
-                }
-
-                // Custom User-Authored Waypoint Voice Calls attached to this route
-                ForEach(pkg.customWaypoints) { wp in
-                    let label = wp.title ?? wp.calls.first?.spokenText ?? "Call perso"
-                    Annotation(label, coordinate: CLLocationCoordinate2D(latitude: wp.coordinate.latitude, longitude: wp.coordinate.longitude)) {
-                        ZStack {
-                            Circle()
-                                .fill(Color.black.opacity(0.92))
-                                .frame(width: 28, height: 28)
-                            Circle()
-                                .stroke(Color.purple, lineWidth: 2)
-                                .frame(width: 28, height: 28)
-                            Image(systemName: "megaphone.fill")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(.purple)
-                        }
-                        .shadow(color: .black.opacity(0.6), radius: 4)
-                    }
-                }
-
-                if appState.navigationPhase == .previewingRoute || appState.currentDistanceS < 30.0,
-                   let first = pkg.samples.first {
-                    Annotation("Départ", coordinate: CLLocationCoordinate2D(latitude: first.latitude, longitude: first.longitude)) {
-                        Circle()
-                            .fill(.green)
-                            .frame(width: 14, height: 14)
-                            .overlay(Circle().stroke(.white, lineWidth: 2.5))
-                            .shadow(color: .black.opacity(0.5), radius: 3)
-                    }
-                }
-
-                if let last = pkg.samples.last {
-                    Annotation("Arrivée", coordinate: CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude)) {
-                        Image(systemName: "flag.checkered.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.white, .red)
-                            .shadow(color: .black.opacity(0.5), radius: 4)
-                    }
-                }
-            }
-
-            // User-Reported Alerts (Police / Danger / Bump / Custom Voice Note)
-            ForEach(appState.userAlerts.filter { $0.kind != .radar }) { alert in
-                let alertColor: Color = switch alert.kind {
-                case .police: .blue
-                case .danger: .red
-                case .bump: .yellow
-                case .customCall: .cyan
-                case .radar: .orange
-                }
-                Annotation(alert.kind.titleFR, coordinate: CLLocationCoordinate2D(latitude: alert.coordinate.latitude, longitude: alert.coordinate.longitude)) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.black.opacity(0.90))
-                            .frame(width: 28, height: 28)
-                        Circle()
-                            .stroke(alertColor, lineWidth: 2)
-                            .frame(width: 28, height: 28)
-                        Image(systemName: alert.kind.systemImage)
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(alertColor)
-                    }
-                    .shadow(color: .black.opacity(0.6), radius: 4)
-                }
-            }
-
-            // Fixed Radar / Speed-Camera Pins (OSM + demo in UITestMode)
-            ForEach(appState.routeSpeedCameras) { cam in
-                Annotation(cam.label, coordinate: CLLocationCoordinate2D(latitude: cam.coordinate.latitude, longitude: cam.coordinate.longitude)) {
-                    VStack(spacing: 1) {
-                        ZStack {
-                            Circle()
-                                .fill(Color.black.opacity(0.90))
-                                .frame(width: 28, height: 28)
-                            Circle()
-                                .stroke(Color.orange, lineWidth: 2)
-                                .frame(width: 28, height: 28)
-                            Image(systemName: "camera.metering.center.weighted")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(.orange)
-                        }
-                        if let limit = cam.maxSpeedKmh {
-                            Text("\(limit)")
-                                .font(.system(size: 9, weight: .black, design: .rounded))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(.white, in: Capsule())
-                                .overlay(Capsule().stroke(.red, lineWidth: 1.5))
-                        }
-                    }
-                    .shadow(color: .black.opacity(0.6), radius: 4)
-                }
-            }
-
-            // Armed Segment Start / Split / Finish Gate Markers
-            if let armedId = appState.armedSegmentId,
-               let bundle = appState.savedSegments.first(where: { $0.id == armedId }) {
-                MapPolyline(coordinates: [
-                    CLLocationCoordinate2D(latitude: bundle.segment.startGate.p1.latitude, longitude: bundle.segment.startGate.p1.longitude),
-                    CLLocationCoordinate2D(latitude: bundle.segment.startGate.p2.latitude, longitude: bundle.segment.startGate.p2.longitude),
-                ])
-                .stroke(.green, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-
-                ForEach(bundle.segment.splitGates) { split in
-                    MapPolyline(coordinates: [
-                        CLLocationCoordinate2D(latitude: split.p1.latitude, longitude: split.p1.longitude),
-                        CLLocationCoordinate2D(latitude: split.p2.latitude, longitude: split.p2.longitude),
-                    ])
-                    .stroke(.yellow, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                }
-
-                MapPolyline(coordinates: [
-                    CLLocationCoordinate2D(latitude: bundle.segment.finishGate.p1.latitude, longitude: bundle.segment.finishGate.p1.longitude),
-                    CLLocationCoordinate2D(latitude: bundle.segment.finishGate.p2.latitude, longitude: bundle.segment.finishGate.p2.longitude),
-                ])
-                .stroke(.red, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-            }
-
-            // Nearby Public Rally Stages Overlay on Main Navigation Map
-            if appState.hudConfig.showNearbyRallyStagesOnMap,
-               appState.navigationPhase == .idle || appState.navigationPhase == .freeRide {
-                ForEach(appState.nearbyRallyStagesForMap) { stage in
-                    MapPolyline(coordinates: stage.previewCoordinates.map {
-                        CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
-                    })
-                    .stroke(stage.category.badgeColor.opacity(0.65), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [6, 5]))
-
-                    Annotation("", coordinate: CLLocationCoordinate2D(latitude: stage.startCoordinate.latitude, longitude: stage.startCoordinate.longitude)) {
-                        Button {
-                            appState.selectedMapRallyStage = stage
-                        } label: {
-                            ZStack {
-                                Circle()
-                                    .fill(stage.category.badgeColor)
-                                    .frame(width: 22, height: 22)
-                                Image(systemName: "flag.checkered")
-                                    .font(.system(size: 10, weight: .black))
-                                    .foregroundStyle(.black)
-                            }
-                            .overlay(Circle().stroke(.white, lineWidth: 1.3))
-                            .shadow(color: .black.opacity(0.5), radius: 3)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            // Live PB Ghost Car Marker during active Chrono run
-            if let ghost = appState.liveGhostCoordinate {
-                Annotation("PB", coordinate: CLLocationCoordinate2D(latitude: ghost.latitude, longitude: ghost.longitude)) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.purple.opacity(0.28))
-                            .frame(width: 34, height: 34)
-                        Circle()
-                            .fill(Color.purple.opacity(0.88))
-                            .frame(width: 22, height: 22)
-                        Image(systemName: "location.north.fill")
-                            .font(.system(size: 11, weight: .black))
-                            .foregroundStyle(.white)
-                            .rotationEffect(.degrees(appState.liveGhostHeadingDegrees))
-                    }
-                    .overlay(Circle().stroke(.white.opacity(0.85), lineWidth: 1.5))
-                    .shadow(color: .purple, radius: 5)
-                }
-            }
-
-            // Directional Waze-style Vehicle Chevron
-            if let car = activeCarCoordinate {
-                Annotation("", coordinate: CLLocationCoordinate2D(latitude: car.latitude, longitude: car.longitude)) {
-                    ZStack {
-                        Circle()
-                            .fill(accentColor.opacity(0.22))
-                            .frame(width: 48, height: 48)
-                        Circle()
-                            .fill(Color(red: 0.04, green: 0.14, blue: 0.24).opacity(0.95))
-                            .frame(width: 36, height: 36)
-                        Circle()
-                            .stroke(accentColor, lineWidth: 2.5)
-                            .frame(width: 36, height: 36)
-                        Image(systemName: "location.north.fill")
-                            .font(.system(size: 18, weight: .black))
-                            .foregroundStyle(.white)
-                            .rotationEffect(.degrees(arrowRotationDegrees))
-                    }
-                    .shadow(color: accentColor.opacity(0.55), radius: 6)
-                }
-            }
-        }
-        .mapStyle(resolvedMapStyle)
-        .mapControls { }
-        .onMapCameraChange(frequency: .continuous) { context in
-            if appState.navigationPhase == .pickingOnMap {
-                let c = context.region.center
-                mapCenterCoordinate = GeoCoordinate(latitude: c.latitude, longitude: c.longitude)
-            }
-            if !isHeadingUpLocked && abs(context.camera.heading - mapCameraHeading) >= 1.5 {
-                mapCameraHeading = context.camera.heading
-            }
-        }
-        .onChange(of: cameraPosition) { _, newPos in
-            if newPos.positionedByUser {
-                detachFromUserGesture()
-            }
-        }
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 6).onChanged { _ in
-                detachFromUserGesture()
-            }
-        )
-        .simultaneousGesture(
-            MagnifyGesture().onChanged { _ in
-                detachFromUserGesture()
-            }
-        )
-        .simultaneousGesture(
-            RotateGesture().onChanged { _ in
-                detachFromUserGesture()
-            }
-        )
-    }
+    // MARK: - Full-Screen Interactive Map (Isolated Subview)
+    // Moved to `NavigationMapLayer` below so high-frequency HUD telemetry writes never invalidate the Map body.
 
     private func detachFromUserGesture() {
         if isFollowingUser && appState.navigationPhase != .previewingRoute && appState.navigationPhase != .pickingOnMap {
@@ -496,36 +211,39 @@ struct WazeNavigationView: View {
     // MARK: - Camera Framing Helpers
 
     /// Waze-style 3D heading-up magnet lock for BOTH Idle free-driving and Active navigation.
-    /// Uses a 30 fps critically-damped smoother when moving, and immediate snap when forced.
+    /// Uses a 15 Hz critically-damped smoother paired with linear MapKit animation for 60/120 fps fluidity.
     private func lockCameraToVehicle(forceImmediate: Bool = false) {
         guard let car = activeCarCoordinate else { return }
         if forceImmediate {
-            smoothedCarCoordinate = car
-            smoothedHeadingDegrees = appState.currentHeadingDegrees
+            cameraSmoother.smoothedCarCoordinate = car
+            cameraSmoother.smoothedHeadingDegrees = appState.currentHeadingDegrees
         }
-        let targetCoord = smoothedCarCoordinate ?? car
-        let targetHeading = forceImmediate ? appState.currentHeadingDegrees : smoothedHeadingDegrees
+        let targetCoord = cameraSmoother.smoothedCarCoordinate ?? car
+        let targetHeading = forceImmediate ? appState.currentHeadingDegrees : cameraSmoother.smoothedHeadingDegrees
         applyCamera(at: targetCoord, heading: targetHeading, forced: forceImmediate)
     }
 
     private func tickSmoothedCamera() {
         guard let car = activeCarCoordinate else { return }
-        if let prevCoord = smoothedCarCoordinate {
-            let alpha = appState.isSimulatedDrive ? 0.34 : 0.28
+        if let prevCoord = cameraSmoother.smoothedCarCoordinate {
+            let alpha = appState.isSimulatedDrive ? 0.42 : 0.34
             let nextCoord = GeoCoordinate(
                 latitude: prevCoord.latitude + (car.latitude - prevCoord.latitude) * alpha,
                 longitude: prevCoord.longitude + (car.longitude - prevCoord.longitude) * alpha,
                 altitude: car.altitude
             )
-            let nextHeading = Self.shortestAngleLerp(smoothedHeadingDegrees, appState.currentHeadingDegrees, alpha: alpha)
-            smoothedCarCoordinate = nextCoord
-            smoothedHeadingDegrees = nextHeading
+            let nextHeading = Self.shortestAngleLerp(cameraSmoother.smoothedHeadingDegrees, appState.currentHeadingDegrees, alpha: alpha)
+            cameraSmoother.smoothedCarCoordinate = nextCoord
+            cameraSmoother.smoothedHeadingDegrees = nextHeading
 
-            // Skip redundant MapKit updates on tiny sub-pixel deltas
-            if let lastC = lastAppliedCamCoord {
+            // Deadband to avoid redundant MapKit camera updates on sub-pixel / stationary jitter
+            let isStationary = appState.currentSpeedMPS < 0.5
+            let minDist = isStationary ? 1.5 : 0.35
+            let minDeg = isStationary ? 2.0 : 0.45
+            if let lastC = cameraSmoother.lastAppliedCamCoord {
                 let dMeters = GeoMath.haversineDistance(from: lastC, to: nextCoord)
-                let dDeg = Self.absAngleDiff(lastAppliedCamHeading, nextHeading)
-                if dMeters <= 0.15 && dDeg <= 0.25 {
+                let dDeg = Self.absAngleDiff(cameraSmoother.lastAppliedCamHeading, nextHeading)
+                if dMeters <= minDist && dDeg <= minDeg {
                     return
                 }
             }
@@ -552,15 +270,22 @@ struct WazeNavigationView: View {
         let epsilon = forced ? ((recenterNonce % 2 == 0) ? 0.0 : 0.05) : 0.0
         let pitch: Double = isNav ? 56.0 : 48.0
 
-        lastAppliedCamCoord = car
-        lastAppliedCamHeading = heading
+        cameraSmoother.lastAppliedCamCoord = car
+        cameraSmoother.lastAppliedCamHeading = heading
 
-        cameraPosition = .camera(MapCamera(
+        let nextCamera = MapCameraPosition.camera(MapCamera(
             centerCoordinate: CLLocationCoordinate2D(latitude: lookaheadGeo.latitude, longitude: lookaheadGeo.longitude),
             distance: baseDistance + epsilon,
             heading: heading,
             pitch: pitch
         ))
+        if forced {
+            cameraPosition = nextCamera
+        } else {
+            withAnimation(.linear(duration: 0.09)) {
+                cameraPosition = nextCamera
+            }
+        }
     }
 
     private static func shortestAngleLerp(_ a: Double, _ b: Double, alpha: Double) -> Double {
@@ -2842,9 +2567,335 @@ struct WazeNavigationView: View {
         return dirs[idx]
     }
 
-    private func formatTime(_ date: Date) -> String {
+    private static let cachedTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private func formatTime(_ date: Date) -> String {
+        Self.cachedTimeFormatter.string(from: date)
+    }
+}
+
+// MARK: - Non-Observable Camera Smoother State Box
+
+@MainActor
+private final class CameraSmootherBox {
+    var smoothedCarCoordinate: GeoCoordinate?
+    var smoothedHeadingDegrees: Double = 0.0
+    var lastAppliedCamCoord: GeoCoordinate?
+    var lastAppliedCamHeading: Double = -999.0
+}
+
+// MARK: - Isolated Full-Screen Interactive Map Layer
+// Strictly reads map-only properties so high-frequency HUD telemetry writes (speed, G, BPM, RPM,
+// distances, banners) NEVER invalidate or diff the MapKit layer.
+
+private struct NavigationMapLayer: View {
+    let appState: RallyAppState
+    @Binding var cameraPosition: MapCameraPosition
+    let isHeadingUpLocked: Bool
+    let arrowRotationDegrees: Double
+    let onPickerCenterChange: (GeoCoordinate) -> Void
+    let onCameraHeadingChange: (Double) -> Void
+    let onUserDetach: () -> Void
+
+    private var accentColor: Color { appState.hudConfig.accentTheme.color }
+
+    private var activeCarCoordinate: GeoCoordinate? {
+        appState.displayCoordinate ?? appState.currentCoordinate
+    }
+
+    private var resolvedMapStyle: MapStyle {
+        let traffic = appState.showTraffic
+        switch appState.hudConfig.mapTemplate {
+        case .standard3D:
+            return .standard(elevation: .realistic, emphasis: .muted, pointsOfInterest: .excludingAll, showsTraffic: traffic)
+        case .standardFlat:
+            return .standard(elevation: .flat, emphasis: .automatic, pointsOfInterest: .including([.gasStation, .parking]), showsTraffic: traffic)
+        case .standardDetailed:
+            return .standard(elevation: .realistic, emphasis: .automatic, pointsOfInterest: .all, showsTraffic: traffic)
+        case .hybridSatellite:
+            return .hybrid(elevation: .realistic, pointsOfInterest: .excludingAll, showsTraffic: traffic)
+        case .imageryPure:
+            return .imagery(elevation: .realistic)
+        }
+    }
+
+    var body: some View {
+        let phase = appState.navigationPhase
+        let carCoord = activeCarCoordinate
+        Map(position: $cameraPosition) {
+            if !appState.isSimulatedDrive && carCoord == nil {
+                UserAnnotation()
+            }
+
+            // Free Ride Live Forward Horizon & Severity-Colored Curves (precomputed at ~1 Hz)
+            if phase == .freeRide {
+                ForEach(Array(appState.freeRideRouteChunks.enumerated()), id: \.offset) { _, chunk in
+                    if chunk.count >= 2 {
+                        MapPolyline(coordinates: chunk)
+                            .stroke(
+                                accentColor.opacity(0.82),
+                                style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
+                            )
+                    }
+                }
+                if appState.hudConfig.showCornerSeverityColors {
+                    ForEach(appState.freeRideCornerOverlays) { overlay in
+                        if overlay.coordinates.count >= 2 {
+                            MapPolyline(coordinates: overlay.coordinates)
+                                .stroke(
+                                    RallyTheme.color(for: overlay.severity),
+                                    style: StrokeStyle(lineWidth: 7.5, lineCap: .round, lineJoin: .round)
+                                )
+                        }
+                    }
+                }
+            }
+
+            // Active Route Polyline & Severity-Colored Corners (precomputed once / windowed every 140 m!)
+            if (phase == .previewingRoute || phase == .navigating),
+               let pkg = appState.activePackage, pkg.samples.count >= 2 {
+                let chunks = phase == .navigating
+                    ? appState.visibleNavRouteChunks
+                    : appState.previewRouteChunks
+                ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                    if chunk.count >= 2 {
+                        MapPolyline(coordinates: chunk)
+                            .stroke(
+                                accentColor.opacity(0.75),
+                                style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
+                            )
+                    }
+                }
+
+                if appState.hudConfig.showCornerSeverityColors {
+                    let overlays = phase == .navigating
+                        ? appState.visibleNavCornerOverlays
+                        : appState.allRouteCornerOverlays
+                    ForEach(overlays) { overlay in
+                        if overlay.coordinates.count >= 2 {
+                            MapPolyline(coordinates: overlay.coordinates)
+                                .stroke(
+                                    RallyTheme.color(for: overlay.severity),
+                                    style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round)
+                                )
+                        }
+                    }
+                }
+
+                // Custom User-Authored Waypoint Voice Calls attached to this route
+                ForEach(pkg.customWaypoints) { wp in
+                    let label = wp.title ?? wp.calls.first?.spokenText ?? "Call perso"
+                    Annotation(label, coordinate: CLLocationCoordinate2D(latitude: wp.coordinate.latitude, longitude: wp.coordinate.longitude)) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.black.opacity(0.92))
+                                .frame(width: 28, height: 28)
+                            Circle()
+                                .stroke(Color.purple, lineWidth: 2)
+                                .frame(width: 28, height: 28)
+                            Image(systemName: "megaphone.fill")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.purple)
+                        }
+                    }
+                }
+
+                if phase == .previewingRoute, let first = pkg.samples.first {
+                    Annotation("Départ", coordinate: CLLocationCoordinate2D(latitude: first.latitude, longitude: first.longitude)) {
+                        Circle()
+                            .fill(.green)
+                            .frame(width: 14, height: 14)
+                            .overlay(Circle().stroke(.white, lineWidth: 2.5))
+                    }
+                }
+
+                if let last = pkg.samples.last {
+                    Annotation("Arrivée", coordinate: CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude)) {
+                        Image(systemName: "flag.checkered.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.white, .red)
+                    }
+                }
+            }
+
+            // User-Reported Alerts (cached non-radar array avoids filtering inside body)
+            ForEach(appState.nonRadarUserAlerts) { alert in
+                let alertColor: Color = switch alert.kind {
+                case .police: .blue
+                case .danger: .red
+                case .bump: .yellow
+                case .customCall: .cyan
+                case .radar: .orange
+                }
+                Annotation(alert.kind.titleFR, coordinate: CLLocationCoordinate2D(latitude: alert.coordinate.latitude, longitude: alert.coordinate.longitude)) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.black.opacity(0.90))
+                            .frame(width: 28, height: 28)
+                        Circle()
+                            .stroke(alertColor, lineWidth: 2)
+                            .frame(width: 28, height: 28)
+                        Image(systemName: alert.kind.systemImage)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(alertColor)
+                    }
+                }
+            }
+
+            // Fixed Radar / Speed-Camera Pins (OSM + demo in UITestMode)
+            ForEach(appState.routeSpeedCameras) { cam in
+                Annotation(cam.label, coordinate: CLLocationCoordinate2D(latitude: cam.coordinate.latitude, longitude: cam.coordinate.longitude)) {
+                    VStack(spacing: 1) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.black.opacity(0.90))
+                                .frame(width: 28, height: 28)
+                            Circle()
+                                .stroke(Color.orange, lineWidth: 2)
+                                .frame(width: 28, height: 28)
+                            Image(systemName: "camera.metering.center.weighted")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.orange)
+                        }
+                        if let limit = cam.maxSpeedKmh {
+                            Text("\(limit)")
+                                .font(.system(size: 9, weight: .black, design: .rounded))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(.white, in: Capsule())
+                                .overlay(Capsule().stroke(.red, lineWidth: 1.5))
+                        }
+                    }
+                }
+            }
+
+            // Armed Segment Start / Split / Finish Gate Markers
+            if let armedId = appState.armedSegmentId,
+               let bundle = appState.savedSegments.first(where: { $0.id == armedId }) {
+                MapPolyline(coordinates: [
+                    CLLocationCoordinate2D(latitude: bundle.segment.startGate.p1.latitude, longitude: bundle.segment.startGate.p1.longitude),
+                    CLLocationCoordinate2D(latitude: bundle.segment.startGate.p2.latitude, longitude: bundle.segment.startGate.p2.longitude),
+                ])
+                .stroke(.green, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+
+                ForEach(bundle.segment.splitGates) { split in
+                    MapPolyline(coordinates: [
+                        CLLocationCoordinate2D(latitude: split.p1.latitude, longitude: split.p1.longitude),
+                        CLLocationCoordinate2D(latitude: split.p2.latitude, longitude: split.p2.longitude),
+                    ])
+                    .stroke(.yellow, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                }
+
+                MapPolyline(coordinates: [
+                    CLLocationCoordinate2D(latitude: bundle.segment.finishGate.p1.latitude, longitude: bundle.segment.finishGate.p1.longitude),
+                    CLLocationCoordinate2D(latitude: bundle.segment.finishGate.p2.latitude, longitude: bundle.segment.finishGate.p2.longitude),
+                ])
+                .stroke(.red, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+            }
+
+            // Nearby Public Rally Stages Overlay on Main Navigation Map (precomputed CLLocationCoordinate2D cache)
+            if appState.hudConfig.showNearbyRallyStagesOnMap,
+               phase == .idle || phase == .freeRide {
+                ForEach(appState.nearbyRallyStagesForMap) { stage in
+                    if let coords = appState.nearbyStagePreviewCoords[stage.id], coords.count >= 2 {
+                        MapPolyline(coordinates: coords)
+                            .stroke(stage.category.badgeColor.opacity(0.65), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [6, 5]))
+                    }
+
+                    Annotation("", coordinate: CLLocationCoordinate2D(latitude: stage.startCoordinate.latitude, longitude: stage.startCoordinate.longitude)) {
+                        Button {
+                            appState.selectedMapRallyStage = stage
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(stage.category.badgeColor)
+                                    .frame(width: 22, height: 22)
+                                Image(systemName: "flag.checkered")
+                                    .font(.system(size: 10, weight: .black))
+                                    .foregroundStyle(.black)
+                            }
+                            .overlay(Circle().stroke(.white, lineWidth: 1.3))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Live PB Ghost Car Marker during active Chrono run
+            if let ghost = appState.liveGhostCoordinate {
+                Annotation("PB", coordinate: CLLocationCoordinate2D(latitude: ghost.latitude, longitude: ghost.longitude)) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.purple.opacity(0.28))
+                            .frame(width: 34, height: 34)
+                        Circle()
+                            .fill(Color.purple.opacity(0.88))
+                            .frame(width: 22, height: 22)
+                        Image(systemName: "location.north.fill")
+                            .font(.system(size: 11, weight: .black))
+                            .foregroundStyle(.white)
+                            .rotationEffect(.degrees(appState.liveGhostHeadingDegrees))
+                    }
+                    .overlay(Circle().stroke(.white.opacity(0.85), lineWidth: 1.5))
+                }
+            }
+
+            // Directional Waze-style Vehicle Chevron
+            if let car = carCoord {
+                Annotation("", coordinate: CLLocationCoordinate2D(latitude: car.latitude, longitude: car.longitude)) {
+                    ZStack {
+                        Circle()
+                            .fill(accentColor.opacity(0.22))
+                            .frame(width: 48, height: 48)
+                        Circle()
+                            .fill(Color(red: 0.04, green: 0.14, blue: 0.24).opacity(0.95))
+                            .frame(width: 36, height: 36)
+                        Circle()
+                            .stroke(accentColor, lineWidth: 2.5)
+                            .frame(width: 36, height: 36)
+                        Image(systemName: "location.north.fill")
+                            .font(.system(size: 18, weight: .black))
+                            .foregroundStyle(.white)
+                            .rotationEffect(.degrees(arrowRotationDegrees))
+                    }
+                }
+            }
+        }
+        .mapStyle(resolvedMapStyle)
+        .mapControls { }
+        .onMapCameraChange(frequency: phase == .pickingOnMap ? .continuous : .onEnd) { context in
+            if phase == .pickingOnMap {
+                let c = context.region.center
+                onPickerCenterChange(GeoCoordinate(latitude: c.latitude, longitude: c.longitude))
+            }
+            if !isHeadingUpLocked {
+                onCameraHeadingChange(context.camera.heading)
+            }
+        }
+        .onChange(of: cameraPosition) { _, newPos in
+            if newPos.positionedByUser {
+                onUserDetach()
+            }
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 6).onChanged { _ in
+                onUserDetach()
+            }
+        )
+        .simultaneousGesture(
+            MagnifyGesture().onChanged { _ in
+                onUserDetach()
+            }
+        )
+        .simultaneousGesture(
+            RotateGesture().onChanged { _ in
+                onUserDetach()
+            }
+        )
     }
 }

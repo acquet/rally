@@ -147,7 +147,12 @@ public final class RallyAppState {
     public var lastErrorMessage: String?
 
     // MARK: - User Reports & Alerts
-    public var userAlerts: [UserMapAlert] = []
+    public var userAlerts: [UserMapAlert] = [] {
+        didSet {
+            nonRadarUserAlerts = userAlerts.filter { $0.kind != .radar }
+        }
+    }
+    public private(set) var nonRadarUserAlerts: [UserMapAlert] = []
     public var calibrationStatus: CalibrationStatus = CalibrationStatus(
         state: .uncalibrated,
         qualityScore: 0.0,
@@ -184,11 +189,28 @@ public final class RallyAppState {
     public var isSearchingOSMTracks: Bool = false
     public var selectedMapRallyStage: RallyStageEntry?
     public var nearbyRallyStagesForMap: [RallyStageEntry] = []
+    public private(set) var nearbyStagePreviewCoords: [String: [CLLocationCoordinate2D]] = [:]
     private var lastNearbyStagesRefreshCoord: GeoCoordinate?
+    private var lastIdleSnapCoord: GeoCoordinate?
     private var smoothedDemoRPM: Double = 1400.0
 
     // MARK: - Strava-Style Drive Sessions History ("Sessions" Tab)
-    public var sessions: [DriveSessionRecord] = []
+    public var sessions: [DriveSessionRecord] = [] {
+        didSet {
+            recomputeLifetimeSummary()
+        }
+    }
+    private var cachedLifetimeSummary = SessionsLifetimeSummary(
+        totalSessions: 0,
+        totalDistanceKm: 0.0,
+        totalDurationSeconds: 0.0,
+        totalElevationGainM: 0,
+        bestMaxSpeedKmh: 0.0,
+        bestCombinedG: 0.0,
+        averageDrivingScore: 0,
+        favoriteCount: 0,
+        peakBPM: nil
+    )
     public var isRecordingFreeSession: Bool = false
     public var activeSessionElapsedSeconds: Double = 0.0
     private var activeSessionSamples: [DriveSessionSample] = []
@@ -200,6 +222,10 @@ public final class RallyAppState {
     private var smoothedDemoBPM: Double = 82.0
 
     public var lifetimeSessionsSummary: SessionsLifetimeSummary {
+        cachedLifetimeSummary
+    }
+
+    private func recomputeLifetimeSummary() {
         let totalDist = sessions.reduce(0.0) { $0 + $1.distanceMeters } / 1000.0
         let totalDur = sessions.reduce(0.0) { $0 + $1.durationSeconds }
         let totalElev = sessions.reduce(0) { $0 + $1.elevationGainMeters }
@@ -208,7 +234,7 @@ public final class RallyAppState {
         let avgScore = sessions.isEmpty ? 0 : Int((Double(sessions.reduce(0) { $0 + $1.effectiveDrivingScore }) / Double(sessions.count)).rounded())
         let favCount = sessions.filter { $0.isFavorite == true }.count
         let peakBPM = sessions.compactMap(\.maxBPM).max()
-        return SessionsLifetimeSummary(
+        cachedLifetimeSummary = SessionsLifetimeSummary(
             totalSessions: sessions.count,
             totalDistanceKm: totalDist,
             totalDurationSeconds: totalDur,
@@ -342,7 +368,20 @@ public final class RallyAppState {
     public var freeRideCornerOverlays: [PrecomputedCornerOverlay] = []
 
     // MARK: - Live Telemetry & Co-Driver Calls
-    public var currentCoordinate: GeoCoordinate?
+    public var currentCoordinate: GeoCoordinate? {
+        didSet {
+            guard let c = currentCoordinate else { return }
+            if let last = coarseUserCoordinate {
+                if GeoMath.haversineDistance(from: last, to: c) >= 500.0 {
+                    coarseUserCoordinate = c
+                }
+            } else {
+                coarseUserCoordinate = c
+            }
+        }
+    }
+    /// Low-frequency user coordinate (updates only every >= 500 m) for Discovery/sorting views so driving never churns them.
+    public private(set) var coarseUserCoordinate: GeoCoordinate?
     /// Road-snapped coordinate for smooth jitter-free map display when matched within 18 m of route.
     public var displayCoordinate: GeoCoordinate?
     public var currentSpeedMPS: Double = 0.0
@@ -534,7 +573,11 @@ public final class RallyAppState {
         if let startCoord = currentCoordinate {
             refreshNearbyRallyStages(around: startCoord, force: true)
         } else {
-            nearbyRallyStagesForMap = Array(rallyStagesCatalog.prefix(8))
+            let initialStages = Array(rallyStagesCatalog.prefix(8))
+            nearbyRallyStagesForMap = initialStages
+            nearbyStagePreviewCoords = Dictionary(uniqueKeysWithValues: initialStages.map {
+                ($0.id, $0.previewCoordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) })
+            })
         }
         if !isUITestMode {
             wearableManager.prepareIfPreviouslyPaired()
@@ -956,7 +999,7 @@ public final class RallyAppState {
               let dest = destinationStop,
               let pkg = activePackage else { return }
         let now = Date()
-        guard force || now.timeIntervalSince(lastSessionPersistDate) >= 5.0 else { return }
+        guard force || now.timeIntervalSince(lastSessionPersistDate) >= 15.0 else { return }
         lastSessionPersistDate = now
 
         let snapshot = ActiveNavigationSnapshot(
@@ -974,7 +1017,11 @@ public final class RallyAppState {
             tripSpeedSampleCount: tripSpeedSampleCount,
             savedAt: now
         )
-        sessionStore.save(snapshot)
+        if force {
+            sessionStore.save(snapshot)
+        } else {
+            sessionStore.saveAsync(snapshot)
+        }
     }
 
     // MARK: - Dry-Run Simulation Loop
@@ -1095,7 +1142,9 @@ public final class RallyAppState {
 
         sensorManager.onStateUpdate = { [weak self] fused, calStatus in
             guard let self else { return }
-            self.calibrationStatus = calStatus
+            if self.calibrationStatus != calStatus {
+                self.calibrationStatus = calStatus
+            }
             // During active simulation, ignore real GPS fixes so they don't hijack the simulated car
             // (CoreLocation stays active solely as the OS background keep-alive anchor!)
             if self.isDrivingSessionActive && self.isSimulatedDrive {
@@ -1103,16 +1152,33 @@ public final class RallyAppState {
             }
 
             self.currentCoordinate = fused.coordinate
-            self.currentGPSAccuracyMeters = self.sensorManager.latestHorizontalAccuracyMeters
-            self.isReducedGPSAccuracy = self.sensorManager.isReducedAccuracy
-            self.trackingHealth = fused.health
-            self.currentLateralG = self.sensorManager.latestLateralG
-            self.currentLongitudinalG = self.sensorManager.latestLongitudinalG
+            let quantizedAcc = self.sensorManager.latestHorizontalAccuracyMeters.map { $0.rounded() }
+            if self.currentGPSAccuracyMeters != quantizedAcc {
+                self.currentGPSAccuracyMeters = quantizedAcc
+            }
+            let reducedAcc = self.sensorManager.isReducedAccuracy
+            if self.isReducedGPSAccuracy != reducedAcc {
+                self.isReducedGPSAccuracy = reducedAcc
+            }
+            if self.trackingHealth != fused.health {
+                self.trackingHealth = fused.health
+            }
+            let latG = self.sensorManager.latestLateralG
+            if abs(self.currentLateralG - latG) >= 0.02 {
+                self.currentLateralG = latG
+            }
+            let longG = self.sensorManager.latestLongitudinalG
+            if abs(self.currentLongitudinalG - longG) >= 0.02 {
+                self.currentLongitudinalG = longG
+            }
             self.placeSearch.updateRegion(around: fused.coordinate)
             self.maybeRefreshWeather(around: fused.coordinate)
             self.refreshNearbyRallyStages(around: fused.coordinate)
             if let alt = fused.coordinate.altitude {
-                self.currentAltitudeMeters = Int(alt.rounded())
+                let roundedAlt = Int(alt.rounded())
+                if self.currentAltitudeMeters != roundedAlt {
+                    self.currentAltitudeMeters = roundedAlt
+                }
             }
 
             if self.isRecordingNewSegment {
@@ -1176,20 +1242,32 @@ public final class RallyAppState {
                 // with Waze-style snap-to-road whenever a local OSM road graph tile is loaded!
                 self.currentSpeedMPS = fused.speedMPS
                 self.maybeRefreshLocalRoadGraph(around: fused.coordinate)
-                if !self.localRoadGraph.edges.isEmpty,
-                   let snap = self.freeRideEngine.snapToRoad(pose: fused, graph: self.localRoadGraph, preferredEdgeId: self.lastSnappedEdgeId) {
-                    self.lastSnappedEdgeId = snap.edgeId
-                    self.displayCoordinate = snap.snappedCoordinate
-                    let targetHdg = fused.speedMPS >= 2.5
-                        ? Self.blendAngles(snap.snappedHeadingDegrees, fused.headingDegrees, weightSecond: 0.35)
-                        : fused.headingDegrees
-                    self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, targetHdg, weightSecond: 0.45)
-                    self.currentRoadDisplayName = snap.roadRef ?? snap.roadName
-                    if let lim = snap.maxSpeedKmh {
-                        self.idleRoadSpeedLimitKmh = lim
+                let movedSinceIdleSnap = self.lastIdleSnapCoord.map {
+                    GeoMath.haversineDistance(from: $0, to: fused.coordinate)
+                } ?? Double.greatestFiniteMagnitude
+                let shouldResnapIdle = fused.speedMPS >= 0.8 || movedSinceIdleSnap >= 3.0 || self.displayCoordinate == nil
+                if shouldResnapIdle {
+                    self.lastIdleSnapCoord = fused.coordinate
+                    if !self.localRoadGraph.edges.isEmpty,
+                       let snap = self.freeRideEngine.snapToRoad(pose: fused, graph: self.localRoadGraph, preferredEdgeId: self.lastSnappedEdgeId) {
+                        self.lastSnappedEdgeId = snap.edgeId
+                        self.displayCoordinate = snap.snappedCoordinate
+                        let targetHdg = fused.speedMPS >= 2.5
+                            ? Self.blendAngles(snap.snappedHeadingDegrees, fused.headingDegrees, weightSecond: 0.35)
+                            : fused.headingDegrees
+                        self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, targetHdg, weightSecond: 0.45)
+                        let nextRoad = snap.roadRef ?? snap.roadName
+                        if self.currentRoadDisplayName != nextRoad {
+                            self.currentRoadDisplayName = nextRoad
+                        }
+                        if let lim = snap.maxSpeedKmh, self.idleRoadSpeedLimitKmh != lim {
+                            self.idleRoadSpeedLimitKmh = lim
+                        }
+                    } else {
+                        self.displayCoordinate = fused.coordinate
+                        self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, fused.headingDegrees, weightSecond: 0.45)
                     }
                 } else {
-                    self.displayCoordinate = fused.coordinate
                     self.currentHeadingDegrees = Self.blendAngles(self.currentHeadingDegrees, fused.headingDegrees, weightSecond: 0.45)
                 }
                 self.maybeRefreshNearbyIdleContext(around: fused.coordinate)
@@ -2570,9 +2648,17 @@ public final class RallyAppState {
             }
         }
         smoothedDemoRPM = smoothedDemoRPM * 0.65 + targetRPM * 0.35
-        currentOBDRPM = Int(smoothedDemoRPM.rounded())
-        currentOBDThrottlePercent = min(100.0, max(0.0, 18.0 + longG * 95.0))
-        currentOBDCoolantTempC = 89
+        let newRPM = Int(smoothedDemoRPM.rounded())
+        if currentOBDRPM != newRPM {
+            currentOBDRPM = newRPM
+        }
+        let newThrottle = (min(100.0, max(0.0, 18.0 + longG * 95.0))).rounded()
+        if currentOBDThrottlePercent != newThrottle {
+            currentOBDThrottlePercent = newThrottle
+        }
+        if currentOBDCoolantTempC != 89 {
+            currentOBDCoolantTempC = 89
+        }
     }
 
     // MARK: - Rally Discovery Actions ("Spéciales" Tab)
@@ -2587,7 +2673,11 @@ public final class RallyAppState {
             GeoMath.haversineDistance(from: coord, to: $1.startCoordinate)
         }
         let within50km = sorted.filter { GeoMath.haversineDistance(from: coord, to: $0.startCoordinate) <= 50_000.0 }
-        nearbyRallyStagesForMap = Array((within50km.isEmpty ? sorted.prefix(6) : within50km.prefix(12)))
+        let selected = Array((within50km.isEmpty ? sorted.prefix(6) : within50km.prefix(12)))
+        nearbyRallyStagesForMap = selected
+        nearbyStagePreviewCoords = Dictionary(uniqueKeysWithValues: selected.map {
+            ($0.id, $0.previewCoordinates.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) })
+        })
     }
 
     public func searchLiveTracksAround(_ coord: GeoCoordinate) async {
@@ -3108,24 +3198,49 @@ public final class RallyAppState {
            let idx = nearestSampleIndex(atS: s, in: samples) {
             let sPt = samples[idx]
             if hasElevationData {
-                currentAltitudeMeters = Int(sPt.elevation.rounded())
-                currentSlopePercent = Int((sPt.slope * 100.0).rounded())
+                let nextAlt = Int(sPt.elevation.rounded())
+                if currentAltitudeMeters != nextAlt { currentAltitudeMeters = nextAlt }
+                let nextSlope = Int((sPt.slope * 100.0).rounded())
+                if currentSlopePercent != nextSlope { currentSlopePercent = nextSlope }
             } else {
-                currentAltitudeMeters = currentCoordinate?.altitude.flatMap { abs($0) > 1.0 ? Int($0.rounded()) : nil }
-                currentSlopePercent = nil
+                let nextAlt = currentCoordinate?.altitude.flatMap { abs($0) > 1.0 ? Int($0.rounded()) : nil }
+                if currentAltitudeMeters != nextAlt { currentAltitudeMeters = nextAlt }
+                if currentSlopePercent != nil { currentSlopePercent = nil }
             }
         }
 
-        if let notes = activePackage?.paceNotes,
-           let idx = notes.firstIndex(where: { $0.distanceEnd >= s }) {
-            let current = notes[idx]
-            upcomingPaceNote = current
-            distanceToUpcomingNote = max(0.0, current.distanceStart - s)
-            nextPaceNotePreview = (idx + 1 < notes.count) ? notes[idx + 1] : nil
-            let seqStart = idx + 1
-            let seqEnd = min(notes.count, seqStart + 3)
-            upcomingPaceNotesSequence = seqStart < seqEnd ? Array(notes[seqStart..<seqEnd]) : []
-        } else {
+        if let notes = activePackage?.paceNotes, !notes.isEmpty {
+            // O(log N) binary search for first note with distanceEnd >= s
+            var lo = 0
+            var hi = notes.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if notes[mid].distanceEnd < s {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo < notes.count {
+                let current = notes[lo]
+                if upcomingPaceNote?.id != current.id {
+                    upcomingPaceNote = current
+                    nextPaceNotePreview = (lo + 1 < notes.count) ? notes[lo + 1] : nil
+                    let seqStart = lo + 1
+                    let seqEnd = min(notes.count, seqStart + 3)
+                    upcomingPaceNotesSequence = seqStart < seqEnd ? Array(notes[seqStart..<seqEnd]) : []
+                }
+                let qDist = Double(Int(max(0.0, current.distanceStart - s).rounded()))
+                if distanceToUpcomingNote != qDist {
+                    distanceToUpcomingNote = qDist
+                }
+            } else if upcomingPaceNote != nil {
+                upcomingPaceNote = nil
+                distanceToUpcomingNote = nil
+                nextPaceNotePreview = nil
+                upcomingPaceNotesSequence = []
+            }
+        } else if upcomingPaceNote != nil {
             upcomingPaceNote = nil
             distanceToUpcomingNote = nil
             nextPaceNotePreview = nil
@@ -3134,14 +3249,19 @@ public final class RallyAppState {
 
         if let navSteps = activePackage?.navigationSteps,
            let nextStep = navSteps.first(where: { $0.maneuver != .depart && $0.distanceS >= s - 10.0 }) {
-            upcomingNavigationStep = nextStep
-            distanceToUpcomingNavStep = max(0.0, nextStep.distanceS - s)
-        } else {
+            if upcomingNavigationStep?.id != nextStep.id {
+                upcomingNavigationStep = nextStep
+            }
+            let qStepDist = Double(Int(max(0.0, nextStep.distanceS - s).rounded()))
+            if distanceToUpcomingNavStep != qStepDist {
+                distanceToUpcomingNavStep = qStepDist
+            }
+        } else if upcomingNavigationStep != nil {
             upcomingNavigationStep = nil
             distanceToUpcomingNavStep = nil
         }
 
-        // Fixed radar / speed-camera countdown within 650 m ahead
+        // Fixed radar / speed-camera countdown within 650 m ahead (quantized to 5 m buckets)
         let upcomingCam = routeSpeedCameras
             .compactMap { cam -> (SpeedCameraAlert, Double)? in
                 guard let camS = cam.snappedRouteS else { return nil }
@@ -3150,7 +3270,14 @@ public final class RallyAppState {
                 return (cam, dist)
             }
             .min { $0.1 < $1.1 }
-        upcomingSpeedCamera = upcomingCam
+        if let (cam, dist) = upcomingCam {
+            let bucketDist = (dist / 5.0).rounded() * 5.0
+            if upcomingSpeedCamera?.0.id != cam.id || upcomingSpeedCamera?.1 != bucketDist {
+                upcomingSpeedCamera = (cam, bucketDist)
+            }
+        } else if upcomingSpeedCamera != nil {
+            upcomingSpeedCamera = nil
+        }
 
         if isNavigating, let (cam, dist) = upcomingCam, dist <= 480.0, !alertedCameraIds.contains(cam.id) {
             alertedCameraIds.insert(cam.id)
@@ -3174,9 +3301,9 @@ public final class RallyAppState {
             }
         }
 
-        // Community alerts (Police / Danger / Bump / Custom Voice Note) ahead
-        let upcomingComm = userAlerts
-            .filter { $0.kind != .radar && !$0.isExpired }
+        // Community alerts (Police / Danger / Bump / Custom Voice Note) ahead (quantized to 5 m buckets)
+        let upcomingComm = nonRadarUserAlerts
+            .filter { !$0.isExpired }
             .compactMap { alert -> (UserMapAlert, Double)? in
                 guard let alertS = alert.snappedRouteS else { return nil }
                 let dist = alertS - s
@@ -3185,10 +3312,17 @@ public final class RallyAppState {
                 return (alert, max(0.0, dist))
             }
             .min { $0.1 < $1.1 }
-        upcomingCommunityAlert = upcomingComm
+        if let (alert, dist) = upcomingComm {
+            let bucketDist = (dist / 5.0).rounded() * 5.0
+            if upcomingCommunityAlert?.0.id != alert.id || upcomingCommunityAlert?.1 != bucketDist {
+                upcomingCommunityAlert = (alert, bucketDist)
+            }
+        } else if upcomingCommunityAlert != nil {
+            upcomingCommunityAlert = nil
+        }
 
         if isNavigating {
-            for alert in userAlerts where alert.kind != .radar && !alert.isExpired && !alertedUserAlertIds.contains(alert.id) {
+            for alert in nonRadarUserAlerts where !alert.isExpired && !alertedUserAlertIds.contains(alert.id) {
                 guard let alertS = alert.snappedRouteS else { continue }
                 let dist = alertS - s
                 let triggerDist = alert.kind == .police ? 550.0 : 450.0

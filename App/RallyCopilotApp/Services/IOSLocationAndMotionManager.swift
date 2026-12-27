@@ -27,6 +27,7 @@ private final class FusionEngineWorker: @unchecked Sendable {
 
     private var smoothedUserAccel = Vector3D.zero
     private var latestCompassHeadingDegrees: Double?
+    private var lastPublishedHeadingDegrees: Double = -999.0
     private var hasLockedDrivingCourse = false
     private var trackingStartedAt: Date?
     private var lastValidGPSTimestamp: Date?
@@ -76,12 +77,17 @@ private final class FusionEngineWorker: @unchecked Sendable {
         queue.async {
             self.latestCompassHeadingDegrees = heading
             let now = Date()
+            var dHdg = (heading - self.lastPublishedHeadingDegrees).truncatingRemainder(dividingBy: 360.0)
+            if dHdg > 180.0 { dHdg -= 360.0 }
+            if dHdg < -180.0 { dHdg += 360.0 }
             guard !self.hasLockedDrivingCourse,
-                  now.timeIntervalSince(self.lastPublishTime) >= 0.08,
+                  now.timeIntervalSince(self.lastPublishTime) >= 0.25,
+                  abs(dHdg) >= 1.5,
                   var state = self.ekf.currentState(at: now),
                   state.speedMPS < 2.0 else { return }
             state.headingDegrees = heading
             self.lastPublishTime = now
+            self.lastPublishedHeadingDegrees = heading
             self.onPublish(self.makeSnapshot(fused: state, imuAccel: nil, imuTimestamp: nil))
         }
     }
@@ -110,16 +116,19 @@ private final class FusionEngineWorker: @unchecked Sendable {
             }
 
             let now = Date()
-            // Publish fused state to @MainActor at ~12.5 Hz (0.08 s) to cut CPU/battery draw by ~75%
-            guard now.timeIntervalSince(self.lastPublishTime) >= 0.08 else { return }
-            self.lastPublishTime = now
+            // Adaptive publish cadence: 10 Hz while moving, 2 Hz when stationary (saves CPU & SwiftUI churn)
+            let isMoving = currentSpeed >= 1.0
+            let minInterval = isMoving ? 0.10 : 0.50
+            guard now.timeIntervalSince(self.lastPublishTime) >= minInterval else { return }
 
             if var fused = self.ekf.latencyCompensatedState(at: now, maxLeadSeconds: 0.16)
                 ?? self.ekf.currentState(at: sample.timestamp) {
                 if !self.hasLockedDrivingCourse, fused.speedMPS < 2.0, let compass = self.latestCompassHeadingDegrees {
                     fused.headingDegrees = compass
                 }
-                let forwardIMU = now.timeIntervalSince(self.lastIMUPublishTime) >= 0.10
+                self.lastPublishTime = now
+                self.lastPublishedHeadingDegrees = fused.headingDegrees
+                let forwardIMU = isMoving && now.timeIntervalSince(self.lastIMUPublishTime) >= 0.10
                 if forwardIMU { self.lastIMUPublishTime = now }
                 self.onPublish(self.makeSnapshot(
                     fused: fused,
